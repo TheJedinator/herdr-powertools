@@ -1272,12 +1272,14 @@ function earlierCodexWeeks(weeks, current) {
 // evals: (the folders host sessions started in) → readEvals()'s answer, or null for none.
 // ---------------------------------------------------------------- Copilot's quota cache
 //
-// Copilot CLI keeps the account's last answer about its plan in copilot-user-cache.json: two `//`
-// lines, then { copilotUserCache: { <login>: { retrievedAt, response } } }, a response with
-// quota_snapshots.premium_interactions (percent_remaining, entitlement, unlimited, timestamp_utc)
-// and quota_reset_date_utc. It counts every Copilot client's use up to its time. The CLI stopped
-// writing the snapshot into its session files after 1.0.108 (issue #42): this is the month's
-// reading now, those a fallback. No network: only what Copilot wrote.
+// Copilot keeps the account's last answer about its plan in copilot-user-cache.json: two `//`
+// lines, then { copilotUserCache: { <key>: { retrievedAt, response } } } (a login can have several
+// entries), a response with quota_snapshots.premium_interactions (percent_remaining, entitlement,
+// unlimited, timestamp_utc) and quota_reset_date_utc. It counts every Copilot client's use up to
+// its time. Copilot CLI (from 1.0.81) and VS Code's Copilot write it when one starts and asks
+// GitHub again, and on the CLI's /usage: never for a message. The CLI stopped writing the snapshot
+// into its session files after 1.0.108 (issue #42): this is the month's reading now, those a
+// fallback. No network: only what Copilot wrote.
 
 function copilotCacheFile(home, env) {
   if (env && process.env.COPILOT_CACHE_HOME) return path.join(path.resolve(process.env.COPILOT_CACHE_HOME), 'copilot-user-cache.json');
@@ -1315,10 +1317,12 @@ function readCopilotCache(file) {
       const free = {};
       for (const kind of ['chat', 'completions']) {
         const balance = snapshots[kind];
-        if (!balance || balance.unlimited || !(balance.entitlement > 0) || !Number.isFinite(balance.remaining)) continue;
+        // quota_remaining is the exact balance (197.1); remaining is that rounded down.
+        const left = Number.isFinite(balance?.quota_remaining) ? balance.quota_remaining : balance?.remaining;
+        if (!balance || balance.unlimited || !(balance.entitlement > 0) || !Number.isFinite(left)) continue;
         const at = Date.parse(balance.timestamp_utc) || retrieved;
         if (!Number.isFinite(at)) continue;
-        const remaining = Math.min(balance.entitlement, Math.max(0, balance.remaining));
+        const remaining = Math.min(balance.entitlement, Math.max(0, left));
         free[kind] = { at, resets, start: monthBefore(resets), remaining, entitlement: balance.entitlement,
           pct: 100 * (1 - remaining / balance.entitlement) };
       }

@@ -186,7 +186,11 @@ const windowOf = (w) => (w?.month ? w.end - w.start : WEEK_MS);
 const windowName = (agent, w) => `${AGENTS[agent]} ${w?.month ? "month" : "week"}`;
 // "1,234 requests", "1 request".
 const requests = (n) => `${commas(n)} ${Math.round(n) === 1 ? "request" : "requests"}`;
-// Copilot's reading comes from the last Copilot CLI call: it says how old it is.
+// "1,234", and one decimal when there is one ("197.1"): a Copilot Free balance.
+const amount = (n) => { const r = Math.round(n * 10) / 10, whole = Math.floor(r); return r === whole ? commas(r) : `${commas(whole)}.${Math.round((r - whole) * 10)}`; };
+// Copilot's reading is the last one a Copilot client saved (at a start, or on the CLI's /usage),
+// not its last call: it says how old it is.
+const BALANCE_READ = "Account allowance when Copilot last refreshed it: when Copilot CLI or VS Code started, or on /usage in Copilot CLI. Messages don't refresh it.";
 const SHARED_QUOTA = "Copilot's premium requests are shared with every Copilot client (VS Code, github.com); what they used since this reading isn't counted.";
 
 // A rectangle w by h, its right corners cut by `cut` (a hatch that reaches the track's end).
@@ -703,7 +707,7 @@ export default class Usage extends View {
       if (!balance) continue;
       const b = limitBlock(balance.pct, balance.resets, balance.resets - balance.start, now);
       if (!b) continue;
-      const plan = `${commas(balance.remaining)} of ${commas(balance.entitlement)} remaining`;
+      const plan = `${amount(balance.remaining)} of ${commas(balance.entitlement)} remaining`;
       rulers.push({ id: `copilot-${kind}`, agent: "copilot", name: label, plan, block: b, balance });
       if (kind === "chat" && weeks.copilot.none) verdicts.push({ agent: "copilot", level: b.level, ...verdict(label, b, null, now) });
     }
@@ -833,7 +837,7 @@ export default class Usage extends View {
       .child(div().flex_1());
     if (stale && r.agent === "copilot") {
       const at = r.balance?.at ?? this.snap.weeks.copilot.at;
-      row1.child(div().id(`usage-read-${r.id}`).text_size(LABEL).text_color(t.dim).tooltip(r.balance ? "Account allowance at the last Copilot CLI reading." : SHARED_QUOTA).child(`read ${ago(at, Date.now())}`));
+      row1.child(div().id(`usage-read-${r.id}`).text_size(LABEL).text_color(t.dim).tooltip(r.balance ? BALANCE_READ : SHARED_QUOTA).child(`read ${ago(at, Date.now())}`));
     } else if (stale) {
       const at = this.snap.weeks[r.agent].at;
       row1.child(div().text_size(LABEL).text_color(t.dim).child(`at ${Date.now() - at > 86_400_000 ? `${short(at)} ` : ""}${clock(at)}`));

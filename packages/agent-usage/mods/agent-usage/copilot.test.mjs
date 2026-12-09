@@ -368,6 +368,37 @@ test('Copilot Free publishes Chat and Completions independently of the premium r
   assert.deepEqual(widgetRows(null, null, RESETS, limitsStep(home).copilot), []);
 });
 
+test('the Free balance is as new as the cache, not as the last reply, and is read exactly', () => {
+  const free = (stamp, chat) => {
+    const e = entry(stamp, 0, RESETS, { has_quota: false, entitlement: 0 });
+    e.response.access_type_sku = 'free_limited_copilot';
+    e.response.quota_snapshots.chat = { entitlement: 200, timestamp_utc: stamp, ...chat };
+    return e;
+  };
+  // Read two hours ago. A reply a minute ago, as Copilot CLI 1.0.11 writes it: that CLI never
+  // writes the cache, and no message does.
+  const first = free(iso(NOW - 2 * H), { remaining: 198, quota_remaining: 198.4 });
+  const home = cacheHome([first]);
+  put(path.join(home, '.copilot', 'session-state', 'late', 'events.jsonl'), jl(start(NOW - H, '/work/code/demo'),
+    ev('assistant.message', NOW - MIN, { messageId: 'late-1', outputTokens: 26 })));
+  const d = run(home, ['--no-state', '--no-devcontainers']);
+  assert.equal(sum(cop(d), 'out'), 26);
+  const w = weekView(prepare([{ machine: null, doc: d }], NOW), NOW, 'copilot');
+  assert.equal(w.free.chat.at, NOW - 2 * H);
+  assert.equal(w.free.chat.remaining, 198.4);
+  assert.equal(limitsStep(home).copilot.at, NOW - 2 * H);
+  // A client started, or /usage ran: a second entry of the same login, the newer one wins.
+  put(cacheFile(home), cacheText([first, free(iso(NOW - 5 * MIN), { remaining: 197, quota_remaining: 197.1 })]));
+  const poll = limitsStep(home).copilot;
+  assert.equal(poll.at, NOW - 5 * MIN);
+  assert.equal(poll.free.chat.at, NOW - 5 * MIN);
+  assert.equal(poll.free.chat.remaining, 197.1);
+  assert.ok(Math.abs(poll.free.chat.pct - 1.45) < 1e-9);
+  // Without the exact figure, the one rounded down.
+  put(cacheFile(home), cacheText([free(iso(NOW - MIN), { remaining: 197 })]));
+  assert.equal(limitsStep(home).copilot.free.chat.remaining, 197);
+});
+
 test('an unlimited plan keeps the earlier months shown', () => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-copilot-unl-state-'));
   fs.writeFileSync(path.join(state, 'copilot.json'), JSON.stringify({ v: 1, months: { [String(OLD_RESETS)]: [[OLD_RESETS - 2 * DAY, 88]] } }));
