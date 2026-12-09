@@ -261,14 +261,16 @@ export function widgetRows(claude, codex, now, copilot = null) {
   add("claude", "Claude 5h", claude?.fiveHour, 5 * HOUR_MS);
   add("codex", "Codex", codex?.week, WEEK_MS);
   if (codex?.short) add("codex", `Codex ${dur(codex.short.windowMs)}`, codex.short, codex.short.windowMs);
-  if (copilot?.resets && copilot.start) add("copilot", "Copilot", copilot, copilot.resets - copilot.start);
+  const chat = copilot?.free?.chat;
+  if (chat) add("copilot", "Copilot Chat", chat, chat.resets - chat.start);
+  else if (copilot?.resets && copilot.start) add("copilot", "Copilot", copilot, copilot.resets - copilot.start);
   const ranked = byDanger(blocks, (x) => x.b);
   const rows = [];
   for (const agent of ["claude", "codex", "copilot"]) {
     const worst = ranked.find((x) => x.agent === agent);
     if (!worst) continue;
     const { label, weekly, b } = worst;
-    const reading = agent === "claude" ? claude : agent === "copilot" ? copilot : codex?.week;
+    const reading = agent === "claude" ? claude : agent === "copilot" ? chat ?? copilot : codex?.week;
     const stale = agent !== "codex" && old(reading);
     const bu = weekly && !stale ? burn(reading, reading.at ?? now, now) : null;
     const words = stale ? `as of ${WEEKDAYS[new Date(reading.at).getDay()]} ${clock(reading.at)}` : short(b, now);

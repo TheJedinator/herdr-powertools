@@ -389,7 +389,7 @@ export function weekView(data, now, agent = "claude") {
   const SLOT = month ? DAY_MS : HOUR_MS;
   const len = month ? (week?.resets && week?.start && week.start < week.resets ? week.resets - week.start : 30 * DAY_MS) : WEEK_MS;
   const days = month ? MONTH_MAX_DAYS : undefined;
-  const more = month ? { month: true, entitlement: lim?.entitlement ?? null, unlimited: lim?.unlimited === true } : {};
+  const more = month ? { month: true, ...(lim?.free && { free: lim.free }), entitlement: lim?.entitlement ?? null, unlimited: lim?.unlimited === true } : {};
   const earlier = (Array.isArray(month ? lim?.months : lim?.weeks) ? (month ? lim.months : lim.weeks) : [])
     .filter((w) => w && typeof w.peak === "number" && (!week?.resets || w.resets < week.resets - 3 * HOUR_MS))
     .sort((a, b) => b.resets - a.resets).slice(0, month ? 12 : 6).reverse().map((w) => ({ resets: w.resets, peak: w.peak }));

@@ -78,9 +78,9 @@ function snapshotCodex(s) {
 function snapshotCopilot(s) {
   const w = s?.weeks?.copilot;
   if (!w || w.at == null) return null;
-  if (w.unlimited) return { at: w.at, pct: null, resets: null, start: null, entitlement: null, unlimited: true };
+  if (w.unlimited || w.none && (w.free || w.entitlement === 0)) return { at: w.at, pct: null, resets: null, start: null, entitlement: w.entitlement, unlimited: w.unlimited, ...(w.free && { free: w.free }) };
   if (w.none) return null;
-  return { at: w.at, pct: w.pct, resets: w.end, start: w.start, entitlement: w.entitlement ?? null, unlimited: false };
+  return { at: w.at, pct: w.pct, resets: w.end, start: w.start, entitlement: w.entitlement ?? null, unlimited: false, ...(w.free && { free: w.free }) };
 }
 
 export function publishLimits(s) {
@@ -169,7 +169,7 @@ export default class Glance {
 
   updateShown(now) {
     const on = (id) => agentOn(shared, id);
-    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") && !this.copilot?.unlimited ? this.copilot : null);
+    const shown = widgetRows(on("claude") ? this.reading : null, on("codex") ? this.codex : null, now, on("copilot") ? this.copilot : null);
     const sig = JSON.stringify(shown);
     if (sig === this.sig) return false;
     this.sig = sig;

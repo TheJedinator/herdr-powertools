@@ -289,6 +289,64 @@ test('the limits step believes what a collection does: a lower reading is held u
   assert.equal(step.at, NOW - MIN);
 });
 
+test('a zero allowance clears a saved false 100% reading and keeps usage and earlier months', () => {
+  const stamp = NOW - MIN;
+  const home = cacheHome([entry(iso(stamp), 0, RESETS, { has_quota: false, entitlement: 0 })], true);
+  const state = path.join(home, 'state');
+  const file = path.join(state, 'copilot.json');
+  const earlier = [[OLD_RESETS - DAY, 88]];
+  put(file, JSON.stringify({ v: 1, months: { [RESETS]: [[stamp, 100]], [OLD_RESETS]: earlier } }));
+  const r = spawnSync(process.execPath, [SCRIPT, '--home', home, '--now', String(NOW), '--state', state, '--limits', '--no-claude'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const poll = JSON.parse(r.stdout).limits.copilot;
+  assert.equal(poll.at, stamp);
+  assert.equal(poll.pct, null);
+  assert.deepEqual(widgetRows(null, null, NOW, poll), []);
+  const d = run(home, ['--state', state, '--no-devcontainers']);
+  assert.ok(cop(d).length > 0);
+  assert.equal(d.limits.copilot.month, null);
+  assert.deepEqual(d.limits.copilot.months, [{ resets: OLD_RESETS, peak: 88 }]);
+  assert.equal(weekView(prepare([{ machine: null, doc: d }], NOW), NOW, 'copilot').none, true);
+  const saved = JSON.parse(fs.readFileSync(file)).months;
+  assert.ok(saved[RESETS].every(([ts]) => ts !== stamp));
+  assert.ok(saved[RESETS].length > 0); // Genuine older session readings survive.
+  assert.equal(Math.max(...saved[OLD_RESETS].map(([, pct]) => pct)), 88);
+
+  // A positive allowance with nothing remaining really is exhausted.
+  put(cacheFile(home), cacheText([entry(iso(NOW), 0, RESETS, { has_quota: false })]));
+  assert.equal(run(home, ['--state', state, '--no-devcontainers']).limits.copilot.month.pct, 100);
+});
+
+test('Copilot Free publishes Chat and Completions independently of the premium request trail', () => {
+  const stamp = iso(NOW - MIN);
+  const cached = entry(stamp, 0, RESETS, { has_quota: false, entitlement: 0 });
+  cached.response.access_type_sku = 'free_limited_copilot';
+  const quotas = cached.response.quota_snapshots;
+  quotas.chat = { entitlement: 200, remaining: 150, timestamp_utc: stamp };
+  quotas.completions = { entitlement: 2000, remaining: 1900, timestamp_utc: stamp };
+  const home = cacheHome([cached], true);
+  const state = path.join(home, 'state');
+  put(path.join(state, 'copilot.json'), JSON.stringify({ v: 1, months: { [RESETS]: [[NOW - MIN, 100]] } }));
+  const d = run(home, ['--state', state, '--no-devcontainers']);
+  const w = weekView(prepare([{ machine: null, doc: d }], NOW), NOW, 'copilot');
+  assert.equal(w.none, true); // No premium request series.
+  const poll = limitsStep(home).copilot;
+  assert.deepEqual(w.free, poll.free);
+  assert.equal(w.free.chat.remaining, 150);
+  assert.equal(w.free.completions.remaining, 1900);
+  const [row] = widgetRows(null, null, NOW, poll);
+  assert.equal(row.label, 'Copilot Chat');
+  assert.equal(row.pct, 25);
+  delete quotas.premium_interactions;
+  quotas.chat.remaining = 0;
+  put(cacheFile(home), cacheText([cached]));
+  assert.equal(widgetRows(null, null, NOW, limitsStep(home).copilot)[0].pct, 100);
+  quotas.chat.remaining = 200;
+  put(cacheFile(home), cacheText([cached]));
+  assert.equal(widgetRows(null, null, NOW, limitsStep(home).copilot)[0].pct, 0);
+  assert.deepEqual(widgetRows(null, null, RESETS, limitsStep(home).copilot), []);
+});
+
 test('an unlimited plan keeps the earlier months shown', () => {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-copilot-unl-state-'));
   fs.writeFileSync(path.join(state, 'copilot.json'), JSON.stringify({ v: 1, months: { [String(OLD_RESETS)]: [[OLD_RESETS - 2 * DAY, 88]] } }));

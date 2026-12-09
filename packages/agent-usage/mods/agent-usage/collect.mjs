@@ -1089,13 +1089,8 @@ class Collector {
 
   copilotPoint(st, ts, q) {
     if (!Number.isFinite(ts) || !q || typeof q !== 'object') return;
-    const resets = Date.parse(q.resetDate);
-    const unlimited = q.isUnlimitedEntitlement === true;
-    const left = q.remainingPercentage;
-    if (!unlimited && (typeof left !== 'number' || !Number.isFinite(resets))) return;
-    st.quota.push({ ts, unlimited, resets: Number.isFinite(resets) ? resets : null,
-      pct: unlimited ? null : Math.round(Math.min(100, Math.max(0, 100 - left)) * 10) / 10,
-      entitlement: typeof q.entitlementRequests === 'number' && q.entitlementRequests > 0 ? q.entitlementRequests : null });
+    const point = premiumReading(ts, Date.parse(q.resetDate), q.remainingPercentage, q.entitlementRequests, q.isUnlimitedEntitlement, q.hasQuota);
+    if (point) st.quota.push(point);
   }
 }
 
@@ -1258,6 +1253,16 @@ function copilotCacheFile(home, env) {
   return path.join(dir, 'copilot-user-cache.json');
 }
 
+// A zero allowance has no percentage used. Keep its timestamp so it supersedes older readings.
+function premiumReading(ts, resets, left, entitlement, unlimited, hasQuota) {
+  unlimited = unlimited === true;
+  const noQuota = !unlimited && (entitlement === 0 || (hasQuota === false && entitlement == null));
+  if (!Number.isFinite(ts) || (!unlimited && !noQuota && (!Number.isFinite(left) || !Number.isFinite(resets)))) return null;
+  return { ts, resets: Number.isFinite(resets) ? resets : null, unlimited,
+    pct: unlimited || noQuota ? null : Math.round(Math.min(100, Math.max(0, 100 - left)) * 10) / 10,
+    entitlement: noQuota ? 0 : typeof entitlement === 'number' && entitlement > 0 ? entitlement : null };
+}
+
 // Each login's reading, as copilotPoint() keeps a session file's: { ts, unlimited, resets, pct, entitlement }.
 function readCopilotCache(file) {
   let text;
@@ -1266,16 +1271,29 @@ function readCopilotCache(file) {
   try { doc = JSON.parse(text.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n')); } catch { return []; }
   const out = [];
   for (const e of Object.values(doc?.copilotUserCache ?? {})) {
-    const r = e?.response, q = r?.quota_snapshots?.premium_interactions;
-    if (!q || typeof q !== 'object') continue;
-    const ts = Date.parse(q.timestamp_utc) || Date.parse(e.retrievedAt);
+    const r = e?.response, snapshots = r?.quota_snapshots;
+    if (!snapshots) continue;
+    const q = snapshots.premium_interactions;
+    const retrieved = Date.parse(e.retrievedAt);
     const resets = Date.parse(r.quota_reset_date_utc);
-    const unlimited = q.unlimited === true;
-    const left = q.percent_remaining;
-    if (!Number.isFinite(ts) || (!unlimited && (typeof left !== 'number' || !Number.isFinite(resets)))) continue;
-    out.push({ ts, unlimited, resets: Number.isFinite(resets) ? resets : null,
-      pct: unlimited ? null : Math.round(Math.min(100, Math.max(0, 100 - left)) * 10) / 10,
-      entitlement: typeof q.entitlement === 'number' && q.entitlement > 0 ? q.entitlement : null });
+    let point = q && premiumReading(Date.parse(q.timestamp_utc) || retrieved, resets, q.percent_remaining, q.entitlement, q.unlimited, q.has_quota);
+    if (r.access_type_sku === 'free_limited_copilot' && Number.isFinite(resets)) {
+      const free = {};
+      for (const kind of ['chat', 'completions']) {
+        const balance = snapshots[kind];
+        if (!balance || balance.unlimited || !(balance.entitlement > 0) || !Number.isFinite(balance.remaining)) continue;
+        const at = Date.parse(balance.timestamp_utc) || retrieved;
+        if (!Number.isFinite(at)) continue;
+        const remaining = Math.min(balance.entitlement, Math.max(0, balance.remaining));
+        free[kind] = { at, resets, start: monthBefore(resets), remaining, entitlement: balance.entitlement,
+          pct: 100 * (1 - remaining / balance.entitlement) };
+      }
+      if (Object.keys(free).length) {
+        if (!point) point = { ts: (free.chat ?? free.completions).at, resets, unlimited: false, pct: null, entitlement: null };
+        point.free = free;
+      }
+    }
+    if (point) out.push(point);
   }
   return out;
 }
@@ -1287,13 +1305,13 @@ function copilotReading(points, now, stateDir = null) {
   const q = points.reduce((a, b) => (!a || b.ts > a.ts ? b : a), null);
   if (!q || (q.resets !== null && q.resets <= now)) return null;
   let pct = q.pct;
-  if (!q.unlimited && q.resets !== null) {
+  if (pct !== null && q.resets !== null) {
     const kept = stateDir ? readJson(path.join(stateDir, 'copilot.json')) : null;
     const same = points.filter((p) => p.resets === q.resets && p.pct !== null).map((p) => [p.ts, p.pct]);
     const win = codexTrail([...pairs(kept?.months?.[String(q.resets)]), ...same], now);
     if (win.pct != null) pct = win.pct;
   }
-  return { at: q.ts, unlimited: q.unlimited, resets: q.resets, start: q.resets === null ? null : monthBefore(q.resets), pct, entitlement: q.entitlement };
+  return { at: q.ts, unlimited: q.unlimited, resets: q.resets, start: q.resets === null ? null : monthBefore(q.resets), pct, entitlement: q.entitlement, ...(q.free && { free: q.free }) };
 }
 
 function finish(col, sources, home, now, evals = null, cpCache = []) {
@@ -1694,6 +1712,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
   // plan's entitlement.
   let copilotLimits = null;
   const copilotWindows = [];
+  const noQuotaPoints = [];
   {
     const once = new Set();
     let newest = null;
@@ -1702,6 +1721,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
       if (once.has(k)) continue;
       once.add(k);
       if (!newest || q.ts > newest.ts) newest = q;
+      if (q.entitlement === 0) noQuotaPoints.push(q);
       if (q.pct === null) continue;
       let win = copilotWindows.find((w) => w.resets === q.resets);
       if (!win) { win = { resets: q.resets, points: [] }; copilotWindows.push(win); }
@@ -1710,8 +1730,8 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
     copilotWindows.sort((a, b) => a.resets - b.resets);
     for (const win of copilotWindows) Object.assign(win, codexTrail(win.points, now));
     if (newest) {
-      copilotLimits = { at: newest.ts, entitlement: newest.entitlement, unlimited: newest.unlimited, month: null, months: [] };
-      const win = newest.unlimited ? null : copilotWindows.find((w) => w.resets === newest.resets);
+      copilotLimits = { at: newest.ts, entitlement: newest.entitlement, unlimited: newest.unlimited, ...(newest.free && { free: newest.free }), month: null, months: [] };
+      const win = newest.pct === null ? null : copilotWindows.find((w) => w.resets === newest.resets);
       if (win) {
         copilotLimits.month = { pct: win.pct, resets: win.resets, start: monthBefore(win.resets), trail: win.trail, restarts: win.restarts, samples: win.samples };
         win.current = true;
@@ -1732,7 +1752,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
   const recentOut = [...recent.values()].filter((x) => live.has(JSON.stringify([x.agent, x.where, x.box, x.project])))
     .map((x) => ({ ...x, cost15: round6(x.cost15), cost60: round6(x.cost60) }))
     .sort((a, b) => b.tok60 - a.tok60 || b.n60 - a.n60 || (a.project < b.project ? -1 : a.project > b.project ? 1 : a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
-  return { rows: outRows, sessions: outSess, codexLimits, codexWindows, copilotLimits, copilotWindows, today, hourlyFrom, top, punch: punchOut, punchDays, recent: recentOut, mapProject, unmapped, evals: ev ? ev.took : null, seen };
+  return { rows: outRows, sessions: outSess, codexLimits, codexWindows, copilotLimits, copilotWindows, noQuotaPoints, today, hourlyFrom, top, punch: punchOut, punchDays, recent: recentOut, mapProject, unmapped, evals: ev ? ev.took : null, seen };
 }
 
 // A session's models: what one reply (or a model's cost-only entry) adds to its model's
@@ -2103,6 +2123,16 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
       const p = readState(pfile, () => ({ v: STATE_V, months: {} }));
       const months = p.months && typeof p.months === 'object' ? p.months : {};
       let pchanged = !exists(pfile) && res.copilotWindows.length > 0, pkey = null;
+      // Older versions saved zero-allowance readings as 100%. Remove only a matching sample.
+      for (const q of res.noQuotaPoints) {
+        const k = String(q.resets), trail = months[k];
+        if (!Array.isArray(trail)) continue;
+        const kept = trail.filter(([ts, pct]) => ts !== q.ts || pct !== 100);
+        if (kept.length === trail.length) continue;
+        if (kept.length) months[k] = kept;
+        else delete months[k];
+        pchanged = true;
+      }
       for (const win of res.copilotWindows) {
         const k = String(win.resets);
         const merged = win.current ? codexTrail([...pairs(months[k]), ...win.points], now) : codexTrail([...pairs(months[k]), ...win.trail]);
@@ -2111,7 +2141,7 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
       }
       const keys = Object.keys(months).sort((a, b) => Number(a) - Number(b));
       while (keys.length > TRAIL_MONTHS) { delete months[keys.shift()]; pchanged = true; }
-      if (copilot) copilot.months = earlierWeeks(months, pkey);
+      if (copilot) copilot.months = earlierWeeks(months, pkey).filter((w) => w.resets <= now);
       if (pchanged) writeAtomic(pfile, { v: STATE_V, months });
     }
   });
@@ -2206,7 +2236,7 @@ async function main(argv) {
   // Copilot on with no reading at all: an empty one, so history() still gives its earlier months;
   // left out again when there are none.
   let copilot = res.copilotLimits ?? (on('copilot') && stateDir ? { at: null, entitlement: null, unlimited: false, month: null, months: [] } : null);
-  if (res.copilotLimits) copilot.months = earlierWeeks(Object.fromEntries(res.copilotWindows.slice(-TRAIL_MONTHS).map((w) => [String(w.resets), w.trail])), copilot.month ? String(copilot.month.resets) : null);
+  if (res.copilotLimits) copilot.months = earlierWeeks(Object.fromEntries(res.copilotWindows.slice(-TRAIL_MONTHS).map((w) => [String(w.resets), w.trail])), copilot.month ? String(copilot.month.resets) : null).filter((w) => w.resets <= now);
   let rows = res.rows;
   let sessions = res.sessions;
   let seen = res.seen;

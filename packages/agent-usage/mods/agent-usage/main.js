@@ -697,6 +697,16 @@ export default class Usage extends View {
       const pl = agent === "codex" ? plan(lx?.plan) : agent === "copilot" && w.entitlement ? requests(w.entitlement) : null;
       rulers.push({ id: `${agent}-week`, agent, week: true, name: windowName(agent, w), plan: pl, block: b, view: w });
     }
+    // Free balances describe account usage across clients, independently of CLI session costs.
+    for (const [kind, label] of [["chat", "Copilot Chat"], ["completions", "Copilot Completions"]]) {
+      const balance = weeks.copilot?.free?.[kind];
+      if (!balance) continue;
+      const b = limitBlock(balance.pct, balance.resets, balance.resets - balance.start, now);
+      if (!b) continue;
+      const plan = `${commas(balance.remaining)} of ${commas(balance.entitlement)} remaining`;
+      rulers.push({ id: `copilot-${kind}`, agent: "copilot", name: label, plan, block: b, balance });
+      if (kind === "chat" && weeks.copilot.none) verdicts.push({ agent: "copilot", level: b.level, ...verdict(label, b, null, now) });
+    }
     // The shorter windows, when there is a reading of one.
     const fh = weeks.claude?.fiveHour;
     if (fh && fh.pct != null && fh.resets) {
@@ -808,7 +818,7 @@ export default class Usage extends View {
     const W = this.rulerW;
     // Claude's and Copilot's readings are not their own use's: old ones say so, and Copilot's
     // always says how old it is.
-    const age = r.agent === "codex" ? null : this.age(r.agent);
+    const age = r.balance ? Date.now() - r.balance.at : r.agent === "codex" ? null : this.age(r.agent);
     const stale = age !== null && (age > STALE_SAY || r.agent === "copilot");
     const dim = age !== null && age > STALE_DIM;
     const p = b.pace;
@@ -822,8 +832,8 @@ export default class Usage extends View {
       .when(Boolean(r.plan), (d) => d.child(div().text_size(BODY).text_color(t.dim).child(r.plan)))
       .child(div().flex_1());
     if (stale && r.agent === "copilot") {
-      const at = this.snap.weeks.copilot.at;
-      row1.child(div().id(`usage-read-${r.id}`).text_size(LABEL).text_color(t.dim).tooltip(SHARED_QUOTA).child(`read ${ago(at, Date.now())}`));
+      const at = r.balance?.at ?? this.snap.weeks.copilot.at;
+      row1.child(div().id(`usage-read-${r.id}`).text_size(LABEL).text_color(t.dim).tooltip(r.balance ? "Account allowance at the last Copilot CLI reading." : SHARED_QUOTA).child(`read ${ago(at, Date.now())}`));
     } else if (stale) {
       const at = this.snap.weeks[r.agent].at;
       row1.child(div().text_size(LABEL).text_color(t.dim).child(`at ${Date.now() - at > 86_400_000 ? `${short(at)} ` : ""}${clock(at)}`));
@@ -923,8 +933,8 @@ export default class Usage extends View {
     const b = r.block;
     const el = div().relative().w(W).h(TICKS_H).flex_none().mt(5);
     const start = b.start, end = b.resets;
-    if (r.week) {
-      const month = Boolean(r.view?.month);
+    if (r.week || r.balance) {
+      const month = Boolean(r.balance || r.view?.month);
       const at = (ms) => evenAt(start, end, ms, month ? MONTH_MAX_DAYS : undefined) / 100 * W;
       const today = localMidnight(now);
       for (let d = localMidnight(start); d < end; d = nextLocalMidnight(d)) {
