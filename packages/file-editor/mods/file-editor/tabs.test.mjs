@@ -21,8 +21,12 @@ function editorTabs(host = {}) {
     // A strip's row of tabs, not scrolled, before its first frame.
     ScrollHandle: { new: () => ({ offset: () => ({ x: 0, y: 0 }), viewport_size: () => ({ width: 0, height: 0 }), release() {} }) },
     edit: { markdownLinks: () => null, tabGap, tabEdge, tabSlot, moveTab },
+    // The scanners and the diagram drawer are tested in their own files.
+    scanMermaid: () => null, withMermaid: blocks => blocks,
+    closeMermaid() {}, mermaidFor: () => null, prepareMermaid() {},
     settings: () => ({ zoom: 1 }),
     shared: () => null,
+    app: () => ({ platform: "linux" }),
     notify: note => notes.push(note.title),
     ...host,
   });
