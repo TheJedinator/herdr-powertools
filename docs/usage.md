@@ -2,7 +2,7 @@
 
 How much of the AI agents' limits is used, whether each will last the week (or, for Copilot, the month), and where the usage went: for Claude Code, Codex and GitHub Copilot CLI, on this Mac and every connected machine. Cmd+Shift+U opens it (or "Usage" in the command palette), and a widget above Spaces shows the same readings at a glance.
 
-![The Usage dialog: a forecast and ruler for each agent, two weekly charts, then projects, models, sessions and a year calendar](images/usage-whole.webp)
+![The Usage dialog: a forecast and ruler for each agent, two weekly charts and the Copilot monthly chart, then projects, models, sessions and a year calendar](images/usage-whole.webp)
 
 *The Usage dialog. Every project, session and figure in the picture is made up.*
 
