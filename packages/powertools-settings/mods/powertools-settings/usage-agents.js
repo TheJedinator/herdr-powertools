@@ -10,7 +10,7 @@
 //            Claude and Codex), as `~/...`
 //   limit    how its limit is read; window: the limit's window ("week" or "month")
 //   cost     what its side figure is: "usd" (its own cost), "estimate" (≈ dollars from a price
-//            table) or "requests" (≈ premium requests)
+//            table) or "requests" (≈ what its plan counts: AI Credits, or premium requests)
 //
 // Each has a switch in Power Tools Settings, shared `agent-usage.<id>`, on unless false: off,
 // the collector doesn't read its files and the widget stops reading its limit.
@@ -21,7 +21,7 @@ export const AGENTS = [
   { id: "codex", name: "Codex", long: "Codex", icon: "icons/codex.svg", files: "~/.codex/sessions",
     limit: "the rate limits in its session files", window: "week", cost: "estimate" },
   { id: "copilot", name: "Copilot", long: "GitHub Copilot CLI", icon: "icons/copilot.svg", tint: true, files: "~/.copilot/session-state",
-    limit: "the premium requests quota in its user cache", window: "month", cost: "requests" },
+    limit: "the quota in its user cache", window: "month", cost: "requests" },
 ];
 
 export const AGENT_IDS = AGENTS.map((a) => a.id);

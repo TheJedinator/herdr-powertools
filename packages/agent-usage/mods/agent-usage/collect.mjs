@@ -60,11 +60,12 @@
 //   punch, punchDays, took (evals: { files, runs, traces, ms } when there is an eval result file)
 //   off       the agents left out by a --no-<agent> flag
 //
-// Copilot (copilotLine): its rows carry `pr`, the premium requests its calls cost (the record's
-// `cost`, a multiplier, not dollars), and `byok: true` for a call on the person's own key (0
-// requests, out of the quota). Its cost is null. limits.copilot is the newest premium_interactions
-// quota snapshot: { at, entitlement, unlimited, month: { pct, resets, trail, samples, restarts } }
-// and the earlier months' peaks (months), kept in copilot.json.
+// Copilot (copilotLine): its rows carry `pr`, its calls' multipliers (the record's `cost`, not
+// dollars), `aiu`, their AI Credits when the record has them (issue #53), and `byok: true` for a
+// call on the person's own key (neither, out of the quota). Its cost is null. limits.copilot is
+// the newest premium_interactions snapshot: { at, entitlement, unlimited, tb (billed by tokens,
+// if the cache says), month: { pct, resets, trail, samples, restarts } } and the earlier months'
+// peaks (months), kept in copilot.json.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -1084,10 +1085,11 @@ class Collector {
     st.replies.clear();
     // inputTokens counts the cache's reads and writes; outputTokens the reasoning.
     const cr = num(u.cacheReadTokens), cw = num(u.cacheWriteTokens);
-    const byok = u.isByok === true;
+    const byok = u.isByok === true, aiu = !byok && u.copilotUsage?.totalNanoAiu;
     st.recs.push({
       id, ts, cwd: st.cwd, model: typeof u.model === 'string' && u.model ? u.model : 'unknown', sub: false, byok,
       in: Math.max(0, num(u.inputTokens) - cr - cw), out: num(u.outputTokens), cr, cw, pr: byok ? 0 : num(u.cost),
+      ...(Number.isFinite(aiu) && { aiu: aiu / 1e9 }),
     });
   }
 
@@ -1191,6 +1193,8 @@ const rowKey = (r, withHour) => [r.d, withHour ? r.h : null, r.agent, r.where, r
 const sessKey = (r) => [r.d, r.agent, r.where, r.box, r.project].join(SEP);
 const weight = (m) => m.in + 5 * m.out + 0.1 * m.cr + 1.25 * m.cw5 + 2 * m.cw1h;
 const round6 = (x) => Math.round(x * 1e6) / 1e6;
+// Adds a Copilot row's multipliers (pr) and AI Credits (aiu) to another's.
+const charge = (o, r) => { for (const f of ['pr', 'aiu']) if (r[f] != null) o[f] = round6((o[f] ?? 0) + r[f]); };
 
 // A Codex window's readings [ms, pct] (copies and other limits already left out) as its trail.
 // Inside a window it only rises, at most one point an hour (a rise inside the hour of the last
@@ -1331,6 +1335,8 @@ function readCopilotCache(file) {
         point.free = free;
       }
     }
+    const tb = r.token_based_billing ?? q?.token_based_billing;
+    if (point && tb != null) point.tb = tb === true;
     if (point) out.push(point);
   }
   return out;
@@ -1514,6 +1520,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
       const rc = cost ?? (base.agent === 'codex' ? codexCost(m.model, m) : null);
       x.n60 += n; x.tok60 += tokSum(m); if (rc !== null) x.cost60 += rc;
       if (m.pr != null) x.pr60 += m.pr;
+      if (m.aiu != null) x.aiu60 = round6((x.aiu60 ?? 0) + m.aiu);
       if (m.ts > now - RECENT_SHORT_MS) { x.n15 += n; if (rc !== null) x.cost15 += rc; if (m.pr != null) x.pr15 += m.pr; }
       if (n > 0 && m.ts > x.last) x.last = m.ts;
     }
@@ -1537,7 +1544,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
     row.n += m.count ?? 1;
     row.in += m.in; row.out += m.out; row.cr += m.cr; row.cw += m.cw;
     if (cost !== null) row.cost = (row.cost ?? 0) + cost;
-    if (m.pr != null) row.pr = (row.pr ?? 0) + m.pr;
+    charge(row, m);
     if (sessionId !== null) {
       const sk = sessKey(r);
       let sr = sessRows.get(sk);
@@ -1663,7 +1670,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
       add(base, r, null, `${st.src.id}:${session}`);
       if (!x) x = { agent: 'copilot', sessionId: session, project: base.project, where: base.where, box: base.box, title: null, first: Infinity, last: -Infinity, n: 0, tok: 0, cost: null, pr: 0, byokTok: 0, models: new Map(), use: new Map() };
       const tok = tokSum(r);
-      x.n++; x.tok += tok; x.pr += r.pr;
+      x.n++; x.tok += tok; charge(x, r);
       if (r.byok) x.byokTok += tok;
       x.models.set(r.model, (x.models.get(r.model) || 0) + tok);
       used(x.use, r, null);
@@ -1675,7 +1682,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
     for (const [k, v] of [...x.models].sort((a, b) => (a[0] < b[0] ? -1 : 1))) if (v > most) { most = v; model = k; }
     // byokTok: its tokens on the person's own key, an other model's (prepare() weighs them).
     const { models, use, byokTok, ...rest } = x;
-    tops.push({ ...rest, model, pr: round6(x.pr), sub: 0, models: useOut(use), ...(byokTok ? { byokTok } : {}) });
+    tops.push({ ...rest, model, sub: 0, models: useOut(use), ...(byokTok ? { byokTok } : {}) });
   }
 
   // --- Plugin evals: a run is a session of its project, at its end, marked where 'eval'. With its
@@ -1769,7 +1776,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
     copilotWindows.sort((a, b) => a.resets - b.resets);
     for (const win of copilotWindows) Object.assign(win, codexTrail(win.points, now));
     if (newest) {
-      copilotLimits = { at: newest.ts, entitlement: newest.entitlement, unlimited: newest.unlimited, ...(newest.free && { free: newest.free }), month: null, months: [] };
+      copilotLimits = { at: newest.ts, entitlement: newest.entitlement, unlimited: newest.unlimited, ...(newest.tb != null && { tb: newest.tb }), ...(newest.free && { free: newest.free }), month: null, months: [] };
       const win = newest.pct === null ? null : copilotWindows.find((w) => w.resets === newest.resets);
       if (win) {
         copilotLimits.month = { pct: win.pct, resets: win.resets, start: monthBefore(win.resets), trail: win.trail, restarts: win.restarts, samples: win.samples };
@@ -1778,7 +1785,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
     }
   }
 
-  const outRows = [...rows.values()].map((r) => ({ ...r, cost: r.cost === null ? null : round6(r.cost), ...(r.pr != null ? { pr: round6(r.pr) } : {}) }));
+  const outRows = [...rows.values()].map((r) => ({ ...r, cost: r.cost === null ? null : round6(r.cost) }));
   const outSess = [...sessRows.values()].map(({ ids, ...r }) => ({ ...r, n: ids.size }));
   const topFrom = now - TOP_DAYS * 86400000;
   const top = tops.filter((x) => x.last >= topFrom).sort((a, b) => b.tok - a.tok || (a.sessionId < b.sessionId ? -1 : 1)).slice(0, TOP_MOST);
@@ -2079,7 +2086,7 @@ function remapHistory(h, res) {
   h.rows = move(lists[0], (r) => rowKey(r, false), res.unmapped.rows, bigger, (o, r) => {
     for (const f of ['n', 'in', 'out', 'cr', 'cw']) o[f] += r[f];
     if (r.cost !== null) o.cost = round6((o.cost ?? 0) + r.cost);
-    if (r.pr != null) o.pr = round6((o.pr ?? 0) + r.pr);
+    charge(o, r);
   });
   h.sessions = move(lists[1], sessKey, res.unmapped.sessions, (a, b) => a.n > b.n, (o, r) => { o.n += r.n; });
   return true;
@@ -2095,10 +2102,10 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
     if (r.d > settled) continue;
     const k = rowKey(r, false);
     let d = daily.get(k);
-    if (!d) { d = { ...r, h: null, n: 0, in: 0, out: 0, cr: 0, cw: 0, cost: null, ...(r.pr != null ? { pr: 0 } : {}) }; daily.set(k, d); }
+    if (!d) { d = { ...r, h: null, n: 0, in: 0, out: 0, cr: 0, cw: 0, cost: null, pr: undefined, aiu: undefined }; daily.set(k, d); }
     d.n += r.n; d.in += r.in; d.out += r.out; d.cr += r.cr; d.cw += r.cw;
     if (r.cost !== null) d.cost = round6((d.cost ?? 0) + r.cost);
-    if (r.pr != null) d.pr = round6(d.pr + r.pr);
+    charge(d, r);
   }
   const sess = res.sessions.filter((s) => s.d <= settled);
 
@@ -2112,7 +2119,8 @@ function history(stateDir, res, limits, codex, now, copilot = null) {
     if (h.paths !== PATHS_V && remapHistory(h, res)) changed = true;
     const hr = new Map();
     for (const r of h.rows || []) hr.set(rowKey(r, false), r);
-    for (const [k, r] of daily) { const s = hr.get(k); if (!s || bigger(r, s)) { hr.set(k, r); changed = true; } }
+    // A day saved without AI Credits gets them while its files still hold it whole.
+    for (const [k, r] of daily) { const s = hr.get(k); if (!s || bigger(r, s) || (r.aiu != null && s.aiu == null && !bigger(s, r))) { hr.set(k, r); changed = true; } }
     const hs = new Map();
     for (const s of h.sessions || []) hs.set(sessKey(s), s);
     for (const s of sess) { const k = sessKey(s); const o = hs.get(k); if (!o || s.n > o.n) { hs.set(k, s); changed = true; } }

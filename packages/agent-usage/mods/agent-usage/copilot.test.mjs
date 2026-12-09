@@ -32,11 +32,13 @@ const ev = (type, ts, data) => ({ type, data, id: `ev-${++n}`, timestamp: iso(ts
 const start = (ts, cwd) => ev('session.start', ts, { sessionId: 's', copilotVersion: '1.0.121', context: { cwd, gitRoot: cwd, branch: 'main' } });
 const resume = (ts, cwd) => ev('session.resume', ts, { resumeTime: iso(ts), context: { cwd, gitRoot: cwd } });
 // A model call: inputTokens counts the cache's reads and writes, outputTokens the reasoning.
+// `cost` is the model's multiplier. t.aiu: what the call was charged in AI Credits (issue #53),
+// written as copilotUsage.totalNanoAiu, a billionth each; without it the record carries none.
 function call(ts, usageId, model, t, extra = {}) {
   return ev('session.usage_record', ts, { usage: {
     model, inputTokens: t.in + (t.cr ?? 0) + (t.cw ?? 0), outputTokens: t.out, cacheReadTokens: t.cr ?? 0, cacheWriteTokens: t.cw ?? 0,
     reasoningTokens: Math.floor(t.out / 3), cost: t.cost ?? 1, isByok: false, initiator: 'user',
-    accounting: { sourceSessionId: 's', sequence: 1, usageId }, copilotUsage: { totalNanoAiu: 1 }, ...extra,
+    accounting: { sourceSessionId: 's', sequence: 1, usageId }, ...(t.aiu == null ? {} : { copilotUsage: { totalNanoAiu: Math.round(t.aiu * 1e9) } }), ...extra,
   } });
 }
 const quota = (pct, over = {}) => ({
@@ -73,15 +75,16 @@ function makeHome() {
     { timestamp: iso(NOW - 2 * H), type: 'turn_context', payload: { model: 'gpt-6.2-sol' } },
     tc(NOW - 30 * MIN, 5000, { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 1000 })));
   // Copilot. Session 1, in alpha then gamma after a resume: two calls today (one BYOK), a
-  // snapshot read from a big line, and an old call of 10 days ago (a day row).
+  // snapshot read from a big line, and an old call of 10 days ago (a day row). Each call's AI
+  // Credits (aiu) are not its multiplier (cost): 6.25 credits against 31 requests.
   const ss = path.join(home, '.copilot', 'session-state');
   put(path.join(ss, 'p1', 'events.jsonl'), jl(
     start(NOW - 10 * DAY - H, P('alpha')),
-    call(NOW - 10 * DAY, 'u-old', 'claude-opus-5.5', { in: 100, out: 50, cr: 1000, cw: 0, cost: 15 }),
+    call(NOW - 10 * DAY, 'u-old', 'claude-opus-5.5', { in: 100, out: 50, cr: 1000, cw: 0, cost: 15, aiu: 3.25 }),
     snapshot(NOW - 10 * DAY + MIN, quota(20)),
     resume(NOW - 3 * H, P('gamma')),
-    call(NOW - 50 * MIN, 'u1', 'gpt-6-luna', { in: 300, out: 200, cr: 2000, cw: 500, cost: 1 }),
-    call(NOW - 45 * MIN, 'u2', 'my-local-model', { in: 700, out: 100, cr: 0, cw: 0, cost: 1 }, { isByok: true }),
+    call(NOW - 50 * MIN, 'u1', 'gpt-6-luna', { in: 300, out: 200, cr: 2000, cw: 500, cost: 1, aiu: 0.4 }),
+    call(NOW - 45 * MIN, 'u2', 'my-local-model', { in: 700, out: 100, cr: 0, cw: 0, cost: 1, aiu: 0.7 }, { isByok: true }),
     snapshot(NOW - 44 * MIN, quota(41.5)),
     { not: 'json' },
   ).replace('{"not":"json"}', '{"type":"session.usage_record","data":'));
@@ -89,8 +92,8 @@ function makeHome() {
   // snapshot line (parsed whole), the newest.
   put(path.join(ss, 'p2', 'events.jsonl'), jl(
     start(NOW - 2 * H, P('beta')),
-    call(NOW - 50 * MIN, 'u1', 'gpt-6-luna', { in: 300, out: 200, cr: 2000, cw: 500, cost: 1 }),
-    call(NOW - 20 * MIN, 'u3', 'claude-opus-5.5', { in: 1000, out: 400, cr: 5000, cw: 1000, cost: 15 }),
+    call(NOW - 50 * MIN, 'u1', 'gpt-6-luna', { in: 300, out: 200, cr: 2000, cw: 500, cost: 1, aiu: 0.4 }),
+    call(NOW - 20 * MIN, 'u3', 'claude-opus-5.5', { in: 1000, out: 400, cr: 5000, cw: 1000, cost: 15, aiu: 2.6 }),
     snapshot(NOW - 19 * MIN, quota(45.2), false),
   ));
   // A session folder with no events yet, and another file that is no session's.
@@ -186,6 +189,35 @@ test('Copilot sessions, top and recent', () => {
   assert.equal(beta.pr15, 0);
 });
 
+test('AI Credits (issue #53): each call\'s totalNanoAiu beside its multiplier, none for BYOK or a record without', () => {
+  const rows = cop();
+  const of = (f) => pick(rows, f)[0];
+  assert.equal(of({ model: 'claude-opus-5.5', project: fx.P('beta') }).aiu, 2.6);
+  assert.equal(of({ model: 'gpt-6-luna' }).aiu, 0.4); // u1 once, not its copy too
+  assert.equal(of({ model: 'claude-opus-5.5', project: fx.P('alpha') }).aiu, 3.25); // the day row
+  assert.equal(sum(rows, 'aiu'), 6.25);
+  assert.equal(sum(rows, 'pr'), 31); // the multipliers are still there
+  assert.equal('aiu' in of({ byok: true }), false);
+  // The last hour's, and a session's.
+  const recent = doc.recent.filter((x) => x.agent === 'copilot');
+  assert.equal(recent.find((x) => x.project === fx.P('beta')).aiu60, 2.6);
+  assert.equal(recent.find((x) => x.project === fx.P('gamma') && !x.byok).aiu60, 0.4);
+  assert.equal('aiu60' in recent.find((x) => x.byok), false);
+  assert.equal(doc.top.find((s) => s.sessionId === 'p2').aiu, 2.6);
+  assert.equal(doc.top.find((s) => s.sessionId === 'p1').aiu, 3.65);
+  // A record without credits has no such field, and a call charged none has 0.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-copilot-aiu-'));
+  put(path.join(home, '.copilot', 'session-state', 'p', 'events.jsonl'), jl(
+    start(NOW - H, '/work/code/x'),
+    call(NOW - 30 * MIN, 'a', 'gpt-6-luna', { in: 10, out: 5, cost: 1 }),
+    call(NOW - 20 * MIN, 'b', 'gpt-6-sol', { in: 10, out: 5, cost: 0, aiu: 0 }),
+  ));
+  const d = run(home, ['--no-state', '--no-devcontainers']);
+  assert.equal('aiu' in pick(cop(d), { model: 'gpt-6-luna' })[0], false);
+  assert.equal(pick(cop(d), { model: 'gpt-6-sol' })[0].aiu, 0);
+  assert.equal('aiu' in d.top[0], true);
+});
+
 test('Copilot limit: the newest snapshot of its month, its trail, from a big line too', () => {
   const l = doc.limits.copilot;
   assert.equal(l.at, NOW - 19 * MIN);
@@ -219,6 +251,31 @@ test('Copilot months: kept in copilot.json, the earlier ones printed with their 
   const again = run(fx.home, ['--state', state, '--no-devcontainers']);
   assert.deepEqual(cop(again), cop(d));
   assert.deepEqual(again.limits.copilot, d.limits.copilot);
+});
+
+test('AI Credits in history: kept with a settled day, and given to a day saved without them', () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), 'usage-copilot-aiu-state-'));
+  const file = path.join(state, 'history.json');
+  const saved = () => JSON.parse(fs.readFileSync(file, 'utf8'));
+  const mine = (h) => h.rows.find((r) => r.agent === 'copilot');
+  const d = run(fx.home, ['--state', state, '--no-devcontainers']);
+  assert.deepEqual([mine(saved()).pr, mine(saved()).aiu], [15, 3.25]);
+  // As a collector from before issue #53 saved the day: its requests only. The files still
+  // hold the day's calls, so the day gets its credits.
+  const before = saved();
+  delete mine(before).aiu;
+  fs.writeFileSync(file, JSON.stringify(before));
+  const again = run(fx.home, ['--state', state, '--no-devcontainers']);
+  assert.deepEqual([mine(saved()).pr, mine(saved()).aiu], [15, 3.25]);
+  assert.deepEqual(cop(again), cop(d));
+  // A saved day with more calls than the files still hold is not replaced by a part of it.
+  const bigger = saved();
+  delete mine(bigger).aiu;
+  mine(bigger).n = 5;
+  fs.writeFileSync(file, JSON.stringify(bigger));
+  run(fx.home, ['--state', state, '--no-devcontainers']);
+  assert.deepEqual([mine(saved()).n, mine(saved()).aiu], [5, undefined]);
+  assert.deepEqual(Object.keys(saved()).sort(), ['paths', 'rows', 'sessions', 'v']);
 });
 
 test('unlimited entitlement: no month, still the usage', () => {
@@ -275,6 +332,21 @@ test('Copilot\'s user cache: the month\'s reading, newest login first, its time 
   assert.equal(l.month.start, START);
   assert.deepEqual(l.month.trail.map((p) => p[1]), [40, 45.2]);
   assert.equal(cop(d).length, 0);
+  assert.equal(l.tb, true); // the quota's own word, as entry() writes it
+  // An answer that says nothing of it.
+  const mute = run(cacheHome([entry(iso(NOW - H), 60, RESETS, { token_based_billing: undefined })]), ['--no-state', '--no-devcontainers']);
+  assert.equal('tb' in mute.limits.copilot, false);
+});
+
+test('Copilot\'s user cache says whether the plan is billed by tokens (`tb`), when the answer does', () => {
+  for (const tb of [true, false]) {
+    const e = entry(iso(NOW - H), 60, RESETS);
+    e.response.token_based_billing = tb;
+    assert.equal(run(cacheHome([e]), ['--no-state', '--no-devcontainers']).limits.copilot.tb, tb);
+    // On the quota alone, when the answer itself doesn't say.
+    const q = entry(iso(NOW - H), 60, RESETS, { token_based_billing: tb });
+    assert.equal(run(cacheHome([q]), ['--no-state', '--no-devcontainers']).limits.copilot.tb, tb);
+  }
 });
 
 test('Copilot\'s user cache and its session files: one month, the newest reading wins', () => {
@@ -505,8 +577,77 @@ test('Copilot rows change nothing of Claude\'s and Codex\'s figures', () => {
   assert.deepEqual(a.models, b.models); // Power Tools Settings' list: Claude's and Codex's models only
 });
 
+// The fixture's document says nothing of how the plan is billed (its readings are the session
+// files'): `billed` gives it the cache's word. `plain`: the same from records without AI Credits
+// (an older Copilot CLI's, or as a collector from before issue #53 prints it).
+const billed = (d, tb) => ({ ...d, limits: { ...d.limits, copilot: { ...d.limits.copilot, tb } } });
+const plain = (() => {
+  const d = structuredClone(doc);
+  for (const x of [...d.rows, ...d.top]) delete x.aiu;
+  for (const x of d.recent) delete x.aiu60;
+  return d;
+})();
+
+test('Copilot in AI Credits (issue #53): the figures, Burning now and the month\'s split, on a plan billed by tokens', () => {
+  const data = prepare(docs(billed(doc, true)), NOW);
+  assert.equal(data.credits, true);
+  const rv = rangeView(data, 'month', null, NOW, []);
+  assert.deepEqual([rv.pgroup.pr, rv.pgroup.credits], [6.25, true]);
+  assert.equal(rv.copilot.find((m) => m.id === 'claude-opus-5.5').pr, 5.85);
+  assert.equal(rv.copilot.find((m) => m.id === 'gpt-6-luna').pr, 0.4);
+  const b = burning(data.recent, 3, ['claude', 'codex', 'copilot']);
+  assert.deepEqual(b.copilot.rows.map((x) => x.pr60).sort((x, y) => x - y), [0.4, 2.6]);
+  assert.equal(data.top.find((s) => s.from === 'copilot' && s.tok === 7400).pr, 2.6);
+  const w = weekView(data, NOW, 'copilot');
+  assert.deepEqual([w.pr, w.credits, w.tb], [6.25, true, true]);
+  // Points by credits: alpha's old call 3.25 of 6.25, where its multiplier was 15 of 31.
+  const pts = Object.fromEntries(w.pts);
+  const key = (p) => Object.keys(data.projects).find((k) => data.projects[k].path === `/work/code/${p}`);
+  assert.ok(Math.abs(pts[key('alpha')] - 45.2 * 3.25 / 6.25) < 0.01);
+  assert.ok(Math.abs(pts[key('gamma')] - 45.2 * 0.4 / 6.25) < 0.01);
+  // No row of the reduced data keeps the collector's field.
+  assert.ok(data.rows.every((r) => !('aiu' in r)));
+});
+
+test('Copilot in premium requests: a plan not billed by tokens, one that doesn\'t say, or records without credits', () => {
+  // Counted by its multipliers whatever the records carry, as before issue #53.
+  for (const d of [billed(doc, false), doc]) {
+    const data = prepare(docs(d), NOW);
+    assert.equal(data.credits, undefined);
+    const w = weekView(data, NOW, 'copilot');
+    assert.deepEqual([w.pr, w.credits, w.tb], [31, false, false]);
+    assert.deepEqual([rangeView(data, 'month', null, NOW, []).pgroup.pr, rangeView(data, 'month', null, NOW, []).pgroup.credits], [31, undefined]);
+  }
+  // Records without credits on a plan billed by tokens: the plan's figure is credits, theirs requests.
+  const old = weekView(prepare(docs(billed(plain, true)), NOW), NOW, 'copilot');
+  assert.deepEqual([old.pr, old.credits, old.tb], [31, false, true]);
+});
+
+test('Copilot in AI Credits on two machines: the newest reading says the unit, records without credits have no charge', () => {
+  // This machine's cache is the newest and says tokens; the other machine's Copilot CLI wrote
+  // no credits and its reading is older.
+  const there = { ...plain, limits: { ...plain.limits, copilot: { ...plain.limits.copilot, at: plain.limits.copilot.at - H, tb: false } } };
+  const data = prepare([{ machine: null, doc: billed(doc, true) }, { machine: 'box', doc: there }], NOW);
+  assert.equal(data.credits, true);
+  const mine = data.rows.filter((r) => r.a === 'copilot');
+  assert.deepEqual(mine.filter((r) => r.m === 'box').map((r) => r.pr), [undefined, undefined, undefined]);
+  assert.equal(weekView(data, NOW, 'copilot').pr, 6.25); // not 6.25 + 31
+  const rv = rangeView(data, 'month', null, NOW, []);
+  assert.equal(rv.pgroup.pr, 6.25);
+  // The other way round, the older reading's word is not taken.
+  const older = { ...there.limits.copilot, tb: true };
+  assert.equal(prepare([{ machine: null, doc: billed(doc, false) }, { machine: 'box', doc: { ...there, limits: { ...there.limits, copilot: older } } }], NOW).credits, undefined);
+  // A model whose records carry no credits at all says nothing, not 0.
+  const some = structuredClone(billed(doc, true));
+  for (const r of some.rows) if (r.model === 'gpt-6-luna') delete r.aiu;
+  const models = rangeView(prepare(docs(some), NOW), 'month', null, NOW, []).copilot;
+  assert.equal(models.find((m) => m.id === 'gpt-6-luna').pr, undefined);
+  assert.equal(models.find((m) => m.id === 'claude-opus-5.5').pr, 5.85);
+});
+
 test('Copilot in reduce.js: its own agent and group, its requests; BYOK an other model of Copilot\'s', () => {
-  const data = prepare(docs(doc), NOW);
+  const data = prepare(docs(plain), NOW);
+  assert.equal(data.credits, undefined);
   assert.equal(data.copilot.entitlement, 300);
   const byok = data.rows.filter((r) => r.from === 'copilot' && r.a === 'other');
   assert.equal(byok.length, 1);
@@ -544,7 +685,7 @@ test('Copilot\'s biggest sessions: one mostly on the person\'s own key is an oth
 });
 
 test('Copilot\'s month: a day a slot from its start, by premium requests, BYOK left out', () => {
-  const data = prepare(docs(doc), NOW);
+  const data = prepare(docs(plain), NOW);
   const w = weekView(data, NOW, 'copilot');
   assert.equal(w.none, false);
   assert.equal(w.month, true);

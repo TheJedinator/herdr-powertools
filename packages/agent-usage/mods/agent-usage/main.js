@@ -18,7 +18,7 @@
 //   charts()    one column per limit (Claude, Codex, then Copilot's month), or one with a switch
 //               when narrow (below WIDE_CHARTS, or WIDE_THREE with three): week() is the time
 //               chart, chartShapes() makes its shapes once per data version, agent and size;
-//               side() is that agent's Burning now and what 1% costs (Copilot's: requests)
+//               side() is that agent's Burning now and what 1% costs (Copilot's: credits or requests)
 //   toolbar()   the range tabs and the range's figures
 //   projects(), middle() (bars, biggest sessions), models() and machines(): the model groups
 //               and a machine with containers or plugin evals fold (folds); the Machines heading
@@ -186,12 +186,18 @@ const windowOf = (w) => (w?.month ? w.end - w.start : WEEK_MS);
 const windowName = (agent, w) => `${AGENTS[agent]} ${w?.month ? "month" : "week"}`;
 // "1,234 requests", "1 request".
 const requests = (n) => `${commas(n)} ${Math.round(n) === 1 ? "request" : "requests"}`;
+// Copilot's AI Credits, with one decimal when there is one: "118.8 credits", "1 credit", and
+// "<0.1 credits" for less than shows.
+const creditsOf = (n) => (n > 0 && n < 0.05 ? "<0.1 credits" : `${amount(n)} ${Math.round(n * 10) === 10 ? "credit" : "credits"}`);
+// What Copilot was charged, or its plan gives, in its unit (issue #53): AI Credits on a plan
+// billed by tokens, premium requests else.
+const charge = (n, credits) => (credits ? creditsOf(n) : requests(n));
 // "1,234", and one decimal when there is one ("197.1"): a Copilot Free balance.
 const amount = (n) => { const r = Math.round(n * 10) / 10, whole = Math.floor(r); return r === whole ? commas(r) : `${commas(whole)}.${Math.round((r - whole) * 10)}`; };
 // Copilot's reading is the last one a Copilot client saved (at a start, or on the CLI's /usage),
 // not its last call: it says how old it is.
 const BALANCE_READ = "Account allowance when Copilot last refreshed it: when Copilot CLI or VS Code started, or on /usage in Copilot CLI. Messages don't refresh it.";
-const SHARED_QUOTA = "Copilot's premium requests are shared with every Copilot client (VS Code, github.com); what they used since this reading isn't counted.";
+const sharedQuota = (credits) => `Copilot's ${credits ? "AI Credits" : "premium requests"} are shared with every Copilot client (VS Code, github.com). This reading counts them all up to its time and nothing since; the projects and figures here are Copilot CLI's alone.`;
 
 // A rectangle w by h, its right corners cut by `cut` (a hatch that reaches the track's end).
 function rect(w, h, cut) {
@@ -698,7 +704,7 @@ export default class Usage extends View {
       const b = limitBlock(w.pct, w.end, windowOf(w), now);
       if (!b) continue;
       verdicts.push({ agent, level: b.level, ...verdict(AGENTS[agent], b, w.burst, now) });
-      const pl = agent === "codex" ? plan(lx?.plan) : agent === "copilot" && w.entitlement ? requests(w.entitlement) : null;
+      const pl = agent === "codex" ? plan(lx?.plan) : agent === "copilot" && w.entitlement ? charge(w.entitlement, w.tb) : null;
       rulers.push({ id: `${agent}-week`, agent, week: true, name: windowName(agent, w), plan: pl, block: b, view: w });
     }
     // Free balances describe account usage across clients, independently of CLI session costs.
@@ -837,7 +843,7 @@ export default class Usage extends View {
       .child(div().flex_1());
     if (stale && r.agent === "copilot") {
       const at = r.balance?.at ?? this.snap.weeks.copilot.at;
-      row1.child(div().id(`usage-read-${r.id}`).text_size(LABEL).text_color(t.dim).tooltip(r.balance ? BALANCE_READ : SHARED_QUOTA).child(`read ${ago(at, Date.now())}`));
+      row1.child(div().id(`usage-read-${r.id}`).text_size(LABEL).text_color(t.dim).tooltip(r.balance ? BALANCE_READ : sharedQuota(this.snap.weeks.copilot.tb)).child(`read ${ago(at, Date.now())}`));
     } else if (stale) {
       const at = this.snap.weeks[r.agent].at;
       row1.child(div().text_size(LABEL).text_color(t.dim).child(`at ${Date.now() - at > 86_400_000 ? `${short(at)} ` : ""}${clock(at)}`));
@@ -1260,13 +1266,13 @@ export default class Usage extends View {
       .child(div().text_size(LABEL).text_color(t.dim).child("last hour"))
       .child(div().flex_1());
     // What one percent of the limit costs at API prices, once there is enough to say; of
-    // Copilot's, in premium requests (its plan's, else what its calls cost).
+    // Copilot's, in its unit (its plan's, else what its calls were charged).
     const w = this.snap.weeks?.[agent];
     const per = w?.month ? (w.entitlement ? w.entitlement / 100 : !w.none && w.pct >= 5 && w.pr > 0 ? w.pr / w.pct : null) : null;
     if (per !== null) {
       head.child(h_flex().gap(5).items_center().text_size(LABEL).text_color(t.muted)
         .child(div().child("1% ≈"))
-        .child(div().font_family(MONO).text_size(BODY).text_color(t.foreground).child(requests(per))));
+        .child(div().font_family(MONO).text_size(BODY).text_color(t.foreground).child(charge(per, w.entitlement ? w.tb : w.credits))));
     } else if (w && !w.month && !w.none && w.pct >= 5 && w.cost > 0) {
       head.child(h_flex().gap(5).items_center().text_size(LABEL).text_color(t.muted)
         .child(div().child("1% ≈"))
@@ -1282,9 +1288,10 @@ export default class Usage extends View {
   perHour(agent, x) {
     const w = this.snap.weeks?.[agent];
     if (!w || w.none || !(w.pct > 0) || !x) return null;
-    // Copilot's: its premium requests, against its plan's; never its tokens (a call on the
-    // person's own key uses none of the quota).
-    if (w.month) return w.entitlement ? (x.pr60 ?? 0) * 100 / w.entitlement : null;
+    // Copilot's: what its calls were charged, against its plan's; never its tokens (a call on
+    // the person's own key uses none of the quota). None while the two are in different units
+    // (records without credits on a plan billed by tokens).
+    if (w.month) return w.entitlement && !w.tb === !w.credits ? (x.pr60 ?? 0) * 100 / w.entitlement : null;
     // By the week's cost per point; tokens of a model with no price (cost60 0) by its tokens per point.
     if (w.cost > 0 && x.cost60 > 0) return x.cost60 / (w.cost / w.pct);
     return w.tok > 0 && x.tok60 > 0 ? x.tok60 / (w.tok / w.pct) : null;
@@ -1632,8 +1639,9 @@ export default class Usage extends View {
       if (groups++) list.child(div().h(4).flex_none());
       list.child(this.groupHead(t, agent, GROUPS[agent], agent, [
         div().font_family(MONO).whitespace_nowrap().child(tokens(g.T)),
-        // Copilot's: the premium requests its calls cost, in place of dollars.
-        div().flex_none().text_right().font_family(MONO).text_color(t.dim).whitespace_nowrap().child(agent === "copilot" ? `≈ ${requests(g.pr ?? 0)}` : g.cost > 0 ? money(g.cost, g.est) : "").when(agent !== "copilot", (d) => d.w(USD_W)),
+        // Copilot's: what its calls were charged in its unit, in place of dollars. A model
+        // whose records carry no credits, in a collection counted in credits, says nothing.
+        div().flex_none().text_right().font_family(MONO).text_color(t.dim).whitespace_nowrap().child(agent === "copilot" ? `≈ ${charge(g.pr ?? 0, g.credits)}` : g.cost > 0 ? money(g.cost, g.est) : "").when(agent !== "copilot", (d) => d.w(USD_W)),
       ]));
       if (this.folds[agent]) return;
       // The models under 1% of the range's tokens are one last dim line, so both groups
@@ -1644,7 +1652,7 @@ export default class Usage extends View {
       for (const m of fold ? ms.filter((x, i) => i === 0 || x.share >= 0.01) : ms) {
         list.child(this.barRow(t, {
           name: [div().min_w(0).truncate().child(m.name), ...(agent === "other" ? [div().flex_none().text_size(LABEL).text_color(t.dim).child(`${m.from === "codex" ? "Codex" : m.from === "copilot" ? "Copilot (BYOK)" : "Claude Code"}${m.priced ? "" : ", no price"}`)]
-            : agent === "copilot" ? [div().flex_none().text_size(LABEL).text_color(t.dim).child(`≈ ${requests(m.pr ?? 0)}`)]
+            : agent === "copilot" ? (m.pr === undefined ? [] : [div().flex_none().text_size(LABEL).text_color(t.dim).child(`≈ ${charge(m.pr, g.credits)}`)])
             : m.priced ? [] : [div().flex_none().text_size(LABEL).text_color(t.dim).child("no price")])],
           indent: CHILD, bar: m.share / top, part: m.share,
         }));
