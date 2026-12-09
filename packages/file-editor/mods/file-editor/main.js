@@ -44,7 +44,9 @@ import * as fieldKeys from "./fieldkeys.js";
 import * as previews from "./preview.js";
 import { formatShortcut } from "./shortcut.js";
 import { scanMarkdownImages } from "./markdown-images.mjs";
+import { scanMermaid, withMermaid } from "./markdown-mermaid.mjs";
 import { closeMedia, mediaFor, prepareMedia, retryMedia } from "./markdown-media.js";
+import { closeMermaid, mermaidFor, prepareMermaid } from "./markdown-mermaid-render.js";
 
 const MOD = "file-editor";
 // The pane's name while it shows no file.
@@ -199,6 +201,7 @@ export default class FileEditor extends View {
     this.store();
     if (this.tab) this.say(null);
     await Promise.all(this.docs.map(d => this.clearMarkdown(d)));
+    await Promise.all(this.docs.map(d => closeMermaid(d)));
     await Promise.all(this.docs.map(d => previews.discard(d.media?.dir)));
   }
 
@@ -543,18 +546,25 @@ export default class FileEditor extends View {
     let preview = d.markdownPreview;
     if (preview?.source !== d.text) {
       const links = edit.markdownLinks(d.text);
-      const blocks = d.text.includes("![") && app()?.platform !== "windows" ? scanMarkdownImages(links?.text ?? d.text) : null;
+      const display = links?.text ?? d.text;
+      // Drawing a diagram needs a local browser and Python, neither of which this mod finds on Windows.
+      const fences = app()?.platform === "windows" ? null : scanMermaid(display);
+      const pictures = display.includes("![") && app()?.platform !== "windows" ? scanMarkdownImages(display) : null;
+      const blocks = fences ? withMermaid(display, pictures ?? [{ type: "text", start: 0, end: display.length, text: display }], fences) : pictures;
       const paths = blocks?.filter(block => block.type === "image").map(block => block.path) ?? [];
       if (!paths.length && preview?.paths.length) closeMedia(d);
-      preview = d.markdownPreview = { source: d.text, links, blocks, paths };
+      if (!fences?.length && preview?.fences?.length) closeMermaid(d);
+      preview = d.markdownPreview = { source: d.text, links, blocks, paths, fences };
       this.indexPreviewMatches(d);
     }
     if (preview.paths.length) prepareMedia(d, preview.paths, cx, mode);
+    if (preview.fences?.length) prepareMermaid(d, preview.fences, cx, mode);
   }
 
   clearMarkdown(d, cx) {
     const preview = d.markdownPreview;
     d.markdownPreview = null;
+    if (preview?.fences?.length) closeMermaid(d, cx);
     if (preview?.paths.length) return closeMedia(d, cx);
   }
 
@@ -1672,6 +1682,7 @@ export default class FileEditor extends View {
       })
       .children(blocks.map(block => {
         if (block.type === "text") return this.markdownText(t, d, tab, links, block).scrollable(false);
+        if (block.type === "mermaid") return this.mermaid(t, d, tab, links, block);
         const media = mediaFor(d, block.path);
         const label = block.alt || block.path;
         const figure = div().id(`fe-md-figure-${tab.n}-${block.start}`).min_w(0).flex_none();
@@ -1685,6 +1696,22 @@ export default class FileEditor extends View {
         const height = width * media.displayHeight / media.displayWidth;
         return figure.child(image(media.asset).w(width).h(height)).tooltip(label);
       }));
+  }
+
+  // One Mermaid fence: the diagram once it is drawn, its code until then and when it cannot be
+  // drawn, so the page always shows what the fence says and the draft is never changed. The
+  // code is the fence as the draft has it, so a selection in it goes back to the same place.
+  mermaid(t, d, tab, links, block) {
+    const figure = div().id(`fe-md-mermaid-${tab.n}-${block.start}`).min_w(0).flex_none();
+    const media = d.markdownPreview?.source === d.text ? mermaidFor(d, block.code) : null;
+    if (media?.asset) {
+      const width = Math.max(1, Math.min(media.width, tab.markdownWidth || 600));
+      return figure.child(image(media.asset).w(width).h(Math.max(1, Math.round(width * media.height / media.width))));
+    }
+    return figure
+      .when(Boolean(media?.error), el => el.child(div().mb(4).text_size(12).text_color(t.dim)
+        .child("This diagram could not be drawn — " + media.error)))
+      .child(this.markdownText(t, d, tab, links, { text: block.text, start: block.start, end: block.end }));
   }
 
   markdownText(t, d, tab, links, block) {

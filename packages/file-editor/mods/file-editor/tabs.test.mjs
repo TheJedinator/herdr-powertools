@@ -20,7 +20,11 @@ function editorTabs(host = {}) {
     previews: { format: path => (path.endsWith(".md") ? "markdown" : null), binary: () => false, discard() {} },
     InputState: { new: () => ({ on() {}, release() {}, value: () => "" }) },
     edit: { markdownLinks: () => null },
+    // The scanners and the diagram drawer are tested in their own files.
+    scanMermaid: () => null, withMermaid: blocks => blocks,
+    closeMermaid() {}, mermaidFor: () => null, prepareMermaid() {},
     settings: () => ({ zoom: 1 }),
+    app: () => ({ platform: "linux" }),
     notify: note => notes.push(note.title),
   });
   const cx = { notify() {}, spawn() {}, timer: { after() {} } };

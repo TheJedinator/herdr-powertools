@@ -39,6 +39,11 @@ packages/spotify-mini/mods/spotify-mini/LICENSE.
 The Spotify wordmark and its icon are Spotify trademarks. The player logo
 comes from https://developer.spotify.com/documentation/design.
 
+The Mermaid diagrams in the File Editor preview are drawn with Mermaid
+(https://github.com/mermaid-js/mermaid, version 11.17.2), which is licensed
+under the MIT License; its bundle and license are in
+packages/file-editor/mods/file-editor/vendor/.
+
 This repository also includes the icons of Material Icon Theme
 (https://github.com/material-extensions/vscode-material-icon-theme, version
 5.40.0), which is licensed under the MIT License:

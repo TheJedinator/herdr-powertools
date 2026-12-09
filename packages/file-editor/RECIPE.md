@@ -22,11 +22,11 @@ The pane has one side or two, left and right or one above the other, each with i
 
 ## Built from
 
-Install both `mods/file-editor/` and `mods/editor-links/` and merge the editor key sections. Include `editor-links` in the personal layout's root `link_handlers`. The link handler accepts regular text files, supported images and PDFs, sends `file-editor.open` with the tab and optional selection, and opens or focuses one editor pane per tab. Use Herdr's native editor and Markdown views. Keep drafts and their last-read text in per-tab local storage. Remote saves use a shell on the file's machine. Stage remote media via `hc exec` and render it locally. Use Poppler for PDF, `sips` on macOS or ImageMagick on Linux for image metadata, and Python 3.9+ with a headless Chromium browser for HTML snapshots. Make the browser action serve saved HTML and project assets on an expiring loopback address.
+Install both `mods/file-editor/` and `mods/editor-links/` and merge the editor key sections. Include `editor-links` in the personal layout's root `link_handlers`. The link handler accepts regular text files, supported images and PDFs, sends `file-editor.open` with the tab and optional selection, and opens or focuses one editor pane per tab. Use Herdr's native editor and Markdown views. Keep drafts and their last-read text in per-tab local storage. Remote saves use a shell on the file's machine. Stage remote media via `hc exec` and render it locally. Use Poppler for PDF, `sips` on macOS or ImageMagick on Linux for image metadata, and Python 3.9+ with a headless Chromium browser for HTML snapshots and for Mermaid diagrams. Make the browser action serve saved HTML and project assets on an expiring loopback address.
 
 ## Watch out
 
-Treat truncated content as read-only. Compare the last-read text before saving and preserve remote file permissions. Forward unsupported binaries and folders to the next link handler. Herdr recognizes terminal paths containing a slash. Preserve Git change marks for staged files and compute marks outside the draw loop.
+Mermaid fences are drawn with the Mermaid bundle shipped in the mod and a local browser, never a remote diagram service. The fence's code stays in the draft; the page shows it until the drawing is ready and when it fails. Bound how many fences are drawn and how big one may be. The browser page must allow no connection and no script but its own, and every host name must resolve nowhere. Treat truncated content as read-only. Compare the last-read text before saving and preserve remote file permissions. Forward unsupported binaries and folders to the next link handler. Herdr recognizes terminal paths containing a slash. Preserve Git change marks for staged files and compute marks outside the draw loop.
 
 ## Done when
 
@@ -36,4 +36,4 @@ Pin one of several open files. Close All leaves the pinned tab and asks about un
 
 With two files open, Cmd+\\ puts the one shown on a second side and Cmd+Alt+\\ moves the keyboard between them. Close the pane and reopen it: both sides return. Close a side's last tab and the other fills the pane. **Editor: Preview to the Side** on a Markdown file shows its page beside the text, and typing updates it.
 
-Open an image, a two-page PDF, a quoted CSV, an SVG and an HTML file from a local project and a paired core. Verify file details and page controls, and that the HTML snapshot shows linked styles and images while the browser can run the saved page.
+Preview a Markdown file with a `mermaid` fence: the diagram shows in place of the fence's code, at the theme's colours, and the draft still holds the code. Break the fence's code and it shows as code with the reason. Open an image, a two-page PDF, a quoted CSV, an SVG and an HTML file from a local project and a paired core. Verify file details and page controls, and that the HTML snapshot shows linked styles and images while the browser can run the saved page.
