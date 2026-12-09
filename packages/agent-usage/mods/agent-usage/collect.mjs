@@ -166,7 +166,7 @@ const isOpenAI = (provider) => typeof provider !== 'string' || provider === '' |
 
 const CLAUDE_NEEDLES = ['"usage":{', '"type":"cost-state"', '"type":"ai-title"'];
 const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type":"token_count"'];
-const COPILOT_NEEDLES = ['"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
+const COPILOT_NEEDLES = ['"type":"assistant.message"', '"type":"session.model_change"', '"type":"session.shutdown"', '"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
 const NEEDLES = { claude: CLAUDE_NEEDLES, codex: CODEX_NEEDLES, copilot: COPILOT_NEEDLES };
 const AGENTS = Object.keys(NEEDLES);
 
@@ -965,7 +965,7 @@ class Collector {
     this.lines++;
     // A Copilot line with a quota snapshot holds the whole request (about 100 KB): only the
     // snapshot and the line's own time are read from it.
-    if (src.agent === 'copilot' && s.length > 32768) { this.copilotQuota(this.copilotFile(src, file), s); return; }
+    if (src.agent === 'copilot' && s.length > 32768 && !s.startsWith('{"type":"assistant.message"') && !s.startsWith('{"type":"session.shutdown"') && !s.startsWith('{"type":"session.usage_record"')) { this.copilotQuota(this.copilotFile(src, file), s); return; }
     let o;
     try { o = JSON.parse(s); } catch { this.bad++; return; }
     if (!o || typeof o !== 'object') { this.bad++; return; }
@@ -1045,7 +1045,7 @@ class Collector {
 
   copilotFile(src, file) {
     let st = this.copilot.get(file);
-    if (!st) { st = { src, file, cwd: null, first: null, recs: [], quota: [] }; this.copilot.set(file, st); }
+    if (!st) { st = { src, file, cwd: null, first: null, recs: [], replies: new Map(), hasUsage: false, model: null, quota: [] }; this.copilot.set(file, st); }
     return st;
   }
 
@@ -1058,8 +1058,19 @@ class Collector {
     const q = d.quotaSnapshots && d.quotaSnapshots.premium_interactions;
     if (q) this.copilotPoint(st, Date.parse(o.timestamp), q);
     if (o.type === 'session.start' || o.type === 'session.resume') {
+      this.finishCopilotReplies(st);
       const cwd = d.context && d.context.cwd;
       if (typeof cwd === 'string' && cwd) { st.cwd = cwd; if (st.first === null) st.first = cwd; }
+      return;
+    }
+    if (o.type === 'session.model_change') { st.model = d.newModel; return; }
+    if (o.type === 'session.shutdown') { this.finishCopilotReplies(st, d.modelMetrics, Date.parse(o.timestamp)); return; }
+    if (o.type === 'assistant.message') {
+      const id = d.messageId || o.id, ts = Date.parse(o.timestamp);
+      if (id && !st.hasUsage && Number.isFinite(ts) && Number.isFinite(d.outputTokens) && d.outputTokens > 0) {
+        st.replies.set(id, { id: 'reply:' + id, ts, cwd: st.cwd, model: st.model || 'unknown',
+          out: d.outputTokens, in: 0, cr: 0, cw: 0, pr: 0 });
+      }
       return;
     }
     const u = d.usage;
@@ -1069,6 +1080,8 @@ class Collector {
     const num = (x) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? x : 0);
     const id = (u.accounting && u.accounting.usageId) || o.id;
     if (!id) return;
+    st.hasUsage = true;
+    st.replies.clear();
     // inputTokens counts the cache's reads and writes; outputTokens the reasoning.
     const cr = num(u.cacheReadTokens), cw = num(u.cacheWriteTokens);
     const byok = u.isByok === true;
@@ -1076,6 +1089,27 @@ class Collector {
       id, ts, cwd: st.cwd, model: typeof u.model === 'string' && u.model ? u.model : 'unknown', sub: false, byok,
       in: Math.max(0, num(u.inputTokens) - cr - cw), out: num(u.outputTokens), cr, cw, pr: byok ? 0 : num(u.cost),
     });
+  }
+
+  // Older CLIs report output on each reply. A one-call shutdown summary also identifies
+  // its input and cache usage unambiguously; a multi-call total has no per-reply timestamps.
+  finishCopilotReplies(st, metrics, closedAt) {
+    if (st.replies.size === 1 && metrics && Object.keys(metrics).length === 1) {
+      const [model, m] = Object.entries(metrics)[0];
+      const reply = st.replies.values().next().value;
+      const u = m?.usage;
+      if (m?.requests?.count === 1 && u?.outputTokens === reply.out && (reply.model === 'unknown' || reply.model === model)) {
+        // A reply already eligible for saved history must keep its row key on later scans.
+        if (Number.isFinite(closedAt) && localParts(reply.ts).d > dayShift(localParts(closedAt).d, -SETTLED_DAYS)) reply.model = model;
+        reply.cr = Math.max(0, u.cacheReadTokens || 0);
+        reply.cw = Math.max(0, u.cacheWriteTokens || 0);
+        reply.in = Math.max(0, (u.inputTokens || 0) - reply.cr - reply.cw);
+        reply.pr = Math.max(0, m.requests.cost || 0);
+      }
+    }
+    for (const reply of st.replies.values()) st.recs.push(reply);
+    st.replies.clear();
+    st.hasUsage = false;
   }
 
   copilotQuota(st, s) {
@@ -1405,6 +1439,7 @@ function finish(col, sources, home, now, evals = null, cpCache = []) {
 
   // --- Copilot: one copy of each call (by its usage id), in the folder its session was in then.
   const pfiles = [...col.copilot.values()].sort((a, b) => (a.file < b.file ? -1 : 1));
+  for (const st of pfiles) col.finishCopilotReplies(st);
   for (const st of pfiles) for (const r of st.recs) {
     r.cwd = r.cwd || st.first || '/';
     if (st.src.where === 'host') raws.push({ path: r.cwd, where: st.src.where });

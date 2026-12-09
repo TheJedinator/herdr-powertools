@@ -116,6 +116,27 @@ test('the collector stays under 120 KB: it runs as one `node -e` argument on oth
   assert.ok(fs.statSync(SCRIPT).size < 120 * 1024, `collect.mjs is ${fs.statSync(SCRIPT).size} bytes`);
 });
 
+test('legacy replies count live, then gain unambiguous shutdown metrics without duplicating usage records', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-legacy-'));
+  const file = path.join(home, '.copilot', 'session-state', 'legacy', 'events.jsonl');
+  const reply = ev('assistant.message', NOW - MIN, { messageId: 'reply-1', outputTokens: 26, content: 'a'.repeat(40000) });
+  put(file, jl(start(NOW - H, '/work/code/demo'), reply, reply));
+  const read = (...flags) => cop(run(home, ['--no-state', '--no-devcontainers', ...flags]));
+  for (const flags of [[], ['--no-rg']]) {
+    const [live] = read(...flags);
+    assert.deepEqual([live.model, live.n, live.out, live.in], ['unknown', 1, 26, 0]);
+  }
+  fs.appendFileSync(file, jl(ev('session.shutdown', NOW, { modelMetrics: {
+    'demo-model': { requests: { count: 1, cost: 1 }, usage: { inputTokens: 120, outputTokens: 26, cacheReadTokens: 20 } },
+  } })));
+  const [closed] = read();
+  assert.deepEqual([closed.model, closed.n, closed.in, closed.cr, closed.out, closed.pr], ['demo-model', 1, 100, 20, 26, 1]);
+  put(file, jl(start(NOW - H, '/work/code/demo'), reply, call(NOW - MIN, 'usage-1', 'demo-model', { in: 100, out: 26 }), reply));
+  const modern = read();
+  assert.equal(sum(modern, 'n'), 1);
+  assert.equal(sum(modern, 'out'), 26);
+});
+
 test('Copilot: ripgrep and plain Node read the same', () => {
   const norg = run(fx.home, ['--no-state', '--no-devcontainers', '--no-rg']);
   if (HAS_RG) assert.equal(doc.took.via, 'rg');
