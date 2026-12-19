@@ -732,14 +732,15 @@ function readOmp(home) {
       // when the reply ends, which can fall on the next day.
       const ts = !helper && Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : at;
       const model = typeof m.model === 'string' && m.model ? m.model : 'unknown';
-      // OMP already counts reasoning in output. The four counters sum to totalTokens.
-      s.messages.push({ id: e.id, at, ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
+      // OMP already counts reasoning in output. Codex web-search helpers report a larger
+      // totalTokens without saying which counter holds the rest; `omp stats` keeps the four too.
+      s.messages.push({ ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
         cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1 });
     }, error, chunk => {
       const h = ompHeader(chunk);
       if (!h) return false;
       // Only a task's subagent belongs to its parent. A /fork or resumed copy also names
-      // parentSession but is a session of its own; deduplication drops its copied usage.
+      // parentSession but is a session of its own; the start time drops its copied usage.
       const sub = h.forkTrigger === 'task';
       const parent = sub && typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
       // Newer versions also keep the title in the header. A later title record replaces it.
@@ -749,19 +750,6 @@ function readOmp(home) {
       sessions.set(file, s);
       return true;
     });
-  }
-  // A header without a time keeps its copies, so drop any line seen in an earlier session.
-  // An eight-hex-digit id alone collides even within one machine's history.
-  const seen = new Set();
-  for (const s of [...sessions.values()].sort((a, b) => a.start - b.start || 0)) {
-    let kept = 0;
-    for (const m of s.messages) {
-      const key = `${m.id}:${m.at}:${m.model}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      s.messages[kept++] = m;
-    }
-    s.messages.length = kept;
   }
   return { sessions, source };
 }
