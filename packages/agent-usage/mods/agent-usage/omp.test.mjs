@@ -172,7 +172,7 @@ test('a resumed copy never counts the original again once saved history outlives
   const home = homeOf(t), state = path.join(home, 'state');
   const day = 86400000, old = now - 15 * day;
   const original = put(home, 'original.jsonl', jl(header('original', { timestamp: date(old - 60000) }), reply('00000001', old)));
-  put(home, 'copy.jsonl', jl(header('copy', { timestamp: date(old + 60000) }), reply('00000001', old),
+  put(home, 'copy.jsonl', jl(header('copy', { timestamp: date(old + 60000), cwd: '/work/other' }), reply('00000001', old),
     reply('00000002', old + 120000)));
   const tokens = () => JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now),
     '--no-devcontainers', '--no-rg', '--state', state], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }))
@@ -182,14 +182,30 @@ test('a resumed copy never counts the original again once saved history outlives
   assert.equal(tokens(), 80);
 });
 
-test('a copied reply still counts, once, when its original is gone before its day settles', t => {
+test('a missing middle task keeps its child under the surviving root, also after it returns', t => {
+  const home = homeOf(t), state = path.join(home, 'state'), old = now - 15 * 86400000;
+  const at = { timestamp: date(old - 60000) };
+  put(home, 'root.jsonl', jl(header('main', at), reply('00000001', old)));
+  const worker = put(home, 'root/worker.jsonl', jl(header('worker', at), reply('00000002', old + 1000)));
+  const workerText = fs.readFileSync(worker, 'utf8');
+  put(home, 'root/worker/leaf.jsonl', jl(header('leaf', at), reply('00000003', old + 2000)));
+  const scan = () => JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now),
+    '--no-devcontainers', '--no-rg', '--state', state], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } })).sessions.map(s => s.n);
+  assert.deepEqual(scan(), [1]);
+  fs.rmSync(worker);
+  assert.deepEqual(scan(), [1]);
+  fs.writeFileSync(worker, workerText);
+  assert.deepEqual(scan(), [1]);
+});
+
+test('a missing root takes its project folder cwd, not its task cwd', t => {
   const home = homeOf(t);
-  const copied = reply('00000001', now - 60000);
-  const copy = id => jl(header(id, { timestamp: date(now - 30000) }), copied, reply(id === 'one' ? '00000002' : '00000003'));
-  put(home, 'one.jsonl', copy('one'));
-  put(home, 'two.jsonl', copy('two'));
+  put(home, 'other.jsonl', jl(header('other')));
+  put(home, 'root/task.jsonl', jl(header('task', { forkTrigger: 'task', cwd: '/work/task',
+    parentSession: path.join(home, '.omp', 'agent', 'sessions', 'demo', 'root.jsonl') }), reply('00000001')));
   const doc = run(home);
-  assert.deepEqual(doc.rows.reduce(([n, cost], r) => [n + r.n, cost + r.cost], [0, 0]), [3, 0.75]);
+  assert.deepEqual(doc.rows.map(r => [r.project, r.sub]), [['/work/task', true]]);
+  assert.deepEqual(doc.sessions.map(s => s.project), [project]);
 });
 
 test('a reply is dated when its request started, like omp stats', t => {
