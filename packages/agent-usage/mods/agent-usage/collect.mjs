@@ -723,8 +723,11 @@ function readOmp(home) {
       const m = helper ? e : e?.type === 'message' && e.message?.role === 'assistant' ? e.message : null;
       const u = m?.usage;
       if (!u || typeof u !== 'object' || Array.isArray(u) || typeof e.id !== 'string' || !e.id) return;
-      const at = Date.parse(e.timestamp);
-      if (!Number.isFinite(at)) return;
+      const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+      // A resumed or forked file starts with copies of the original's lines, all written
+      // before its own header. They belong to the original, even after it is deleted, so
+      // settled history never counts them twice.
+      if (!Number.isFinite(at) || at < s.start) return;
       // A reply is dated when its request started, as `omp stats` does. The entry is written
       // when the reply ends, which can fall on the next day.
       const ts = !helper && Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : at;
@@ -741,15 +744,16 @@ function readOmp(home) {
       const parent = sub && typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
       // Newer versions also keep the title in the header. A later title record replaces it.
       const title = typeof h.title === 'string' && h.title.trim() ? h.title.trim() : null;
-      s = { id: h.id, dir: h.cwd, parent, sub, title, messages: [], start: Date.parse(h.timestamp) };
+      const start = typeof h.timestamp === 'string' ? Date.parse(h.timestamp) : NaN;
+      s = { id: h.id, dir: h.cwd, parent, sub, title, messages: [], start: Number.isFinite(start) ? start : -Infinity };
       sessions.set(file, s);
       return true;
     });
   }
-  // Prefer the original session over a later fork, regardless of folder order.
+  // A header without a time keeps its copies, so drop any line seen in an earlier session.
   // An eight-hex-digit id alone collides even within one machine's history.
   const seen = new Set();
-  for (const s of [...sessions.values()].sort((a, b) => a.start - b.start)) {
+  for (const s of [...sessions.values()].sort((a, b) => a.start - b.start || 0)) {
     let kept = 0;
     for (const m of s.messages) {
       const key = `${m.id}:${m.at}:${m.model}`;

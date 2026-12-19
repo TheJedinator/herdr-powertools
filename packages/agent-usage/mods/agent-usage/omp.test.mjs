@@ -13,7 +13,8 @@ const now = Date.parse('2026-11-24T12:00:00Z');
 const date = ms => new Date(ms).toISOString();
 const jl = (...items) => items.map(x => JSON.stringify(x)).join('\n') + '\n';
 const project = '/work/code/demo';
-const header = (id, extra = {}) => ({ type: 'session', version: 3, id, timestamp: date(now - 60000), cwd: project, ...extra });
+// A session's entries are never older than its header, so fixtures start it three days back.
+const header = (id, extra = {}) => ({ type: 'session', version: 3, id, timestamp: date(now - 3 * 86400000), cwd: project, ...extra });
 const usage = { input: 12, output: 7, reasoningTokens: 3, cacheRead: 20, cacheWrite: 1, totalTokens: 40, cost: { total: 0.25 } };
 const reply = (id, ts = now, u = usage) => ({ type: 'message', id, timestamp: date(ts),
   message: { role: 'assistant', provider: 'anthropic', model: 'claude-demo', usage: u, timestamp: ts } });
@@ -111,11 +112,30 @@ test('--no-omp skips the source and lists it in off', t => {
   assert.equal(doc.took.files, 0);
 });
 
-test('Pi sessions under PI_CODING_AGENT_DIR never count as OMP', t => {
+test('Pi sessions under PI_CODING_AGENT_DIR never count as OMP, with or without --home', t => {
   const home = homeOf(t), pi = path.join(home, '.pi', 'agent');
   put(home, 'omp.jsonl', jl(header('omp'), reply('00000001')));
   put(home, 'pi.jsonl', jl(header('pi'), reply('00000002')), pi);
   assert.deepEqual(run(home, [], { PI_CODING_AGENT_DIR: pi }).top.map(s => s.sessionId), ['omp']);
+  // The usual launch has no --home, where other sources honor their environment overrides.
+  const doc = JSON.parse(execFileSync(process.execPath, [collector, '--now', String(now), '--no-devcontainers', '--no-state',
+    '--no-rg', '--no-claude', '--no-codex', '--no-copilot', '--no-opencode', '--no-agy', '--no-quotas'],
+  { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: pi } }));
+  assert.deepEqual(doc.top.map(s => s.sessionId), ['omp']);
+});
+
+test('a resumed copy never counts the original again once saved history outlives it', t => {
+  const home = homeOf(t), state = path.join(home, 'state');
+  const day = 86400000, old = now - 15 * day;
+  const original = put(home, 'original.jsonl', jl(header('original', { timestamp: date(old - 60000) }), reply('00000001', old)));
+  put(home, 'copy.jsonl', jl(header('copy', { timestamp: date(old + 60000), cwd: '/work/other' }), reply('00000001', old),
+    reply('00000002', old + 120000)));
+  const tokens = () => JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now),
+    '--no-devcontainers', '--no-rg', '--state', state], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }))
+    .rows.reduce((n, r) => n + r.in + r.out + r.cr + r.cw, 0);
+  assert.equal(tokens(), 80);
+  fs.rmSync(original);
+  assert.equal(tokens(), 80);
 });
 
 test('a reply is dated when its request started, like omp stats', t => {
@@ -164,6 +184,11 @@ test('anonymized real sessions: a task, a resumed copy and an unpriced old reply
     { ...real.root, id: '01a28a2e-0000-7000-8000-000000000002', timestamp: '2026-11-24T09:30:00.000Z', title: undefined,
       titleSource: undefined, parentSession: root, forkTrigger: 'task' },
     { ...real.reply, id: '9a0b1c2d', timestamp: '2026-11-24T09:31:00.000Z' }));
+  // Codex web-search helpers report totalTokens above the four counters (3968 here). Neither the
+  // file nor `omp stats` says which counter holds the rest, so only the four counters count.
+  const search = { ...real.title, id: '5e4c3b2a', timestamp: '2026-11-24T09:40:00.000Z', purpose: 'web-search', provider: 'codex',
+    usage: { input: 10839, output: 377, cacheRead: 0, cacheWrite: 0, totalTokens: 15184, cost: { total: 0.05 } } };
+  fs.appendFileSync(root, jl(search));
   // A resumed session copies the original's lines byte for byte and adds its own.
   put(home, 'copy.jsonl', jl({ ...real.root, id: '01a28a2e-0000-7000-8000-000000000003', timestamp: '2026-11-24T11:00:00.000Z',
     parentSession: root, providerPromptCacheKey: 'demo', seanceSource: 'demo' }, real.reply, real.title, real.unpriced,
@@ -171,9 +196,9 @@ test('anonymized real sessions: a task, a resumed copy and an unpriced old reply
   const doc = run(home);
   const replies = doc.rows.reduce((n, r) => n + r.n, 0);
   const tokens = doc.rows.reduce((n, r) => n + r.in + r.out + r.cr + r.cw, 0);
-  // Four distinct replies and one helper call, each counted once.
+  // Four distinct replies and two helper calls, each counted once.
   assert.equal(replies, 4);
-  assert.equal(tokens, 15377 * 3 + 15803 + 142147);
+  assert.equal(tokens, 15377 * 3 + 15803 + 142147 + 10839 + 377);
   assert.deepEqual(doc.rows.filter(r => r.sub).map(r => r.n), [1]);
   assert.deepEqual(doc.rows.filter(r => r.cost === null).map(r => r.n), [1]);
   assert.deepEqual(doc.top.map(s => [s.title, s.n]).sort(), [['Demo task', 1], ['Demo task', 3]]);
@@ -185,7 +210,9 @@ test('malformed lines, non-assistant messages and unrelated JSONL do not contrib
   put(home, 'late.jsonl', '{}\n'.repeat(8) + jl(header('late'), reply('00000002')));
   const user = reply('00000003');
   user.message.role = 'user';
-  put(home, 'real.jsonl', jl(header('real'), user) + '{"usage":\n' + jl(reply('00000004')));
+  const bad = reply('00000005');
+  bad.timestamp = { toString: null };
+  put(home, 'real.jsonl', jl(header('real'), user, bad) + '{"usage":\n' + jl(reply('00000004')));
   assert.deepEqual(run(home).top.map(s => [s.sessionId, s.n]), [['real', 1]]);
 });
 
