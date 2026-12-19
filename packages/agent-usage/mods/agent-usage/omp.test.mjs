@@ -70,6 +70,25 @@ test('nested tasks spend in their own folder but count under the root session an
   assert.deepEqual(doc.top.map(s => [s.sessionId, s.title, s.project, s.sub, s.tok]), [['main', 'Root', project, 0.5, 80]]);
 });
 
+test('an older task without forkTrigger is known by its folder, a fork beside its parent is not', t => {
+  const home = homeOf(t);
+  const root = put(home, 'root.jsonl', jl(header('main'), reply('00000001')));
+  put(home, 'root/Worker.jsonl', jl(header('older-task', { parentSession: root }), reply('00000002')));
+  // The oldest versions named the parent by id only.
+  put(home, 'root/Oldest.jsonl', jl(header('oldest-task', { parentSession: 'main' }), reply('00000004')));
+  put(home, 'sibling.jsonl', jl(header('fork', { parentSession: root }), reply('00000003')));
+  const doc = run(home);
+  assert.deepEqual(doc.rows.map(r => [r.sub, r.n]).sort(), [[false, 2], [true, 2]]);
+  assert.deepEqual(doc.top.map(s => [s.sessionId, s.n, s.sub]).sort(), [['fork', 1, 0], ['main', 3, 0.6667]]);
+});
+
+test('a charge without tokens still counts', t => {
+  const home = homeOf(t);
+  put(home, 'charge.jsonl', jl(header('charge'), reply('00000001', now,
+    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0.5 } })));
+  assert.deepEqual(run(home).rows.map(r => [r.n, r.cost]), [[1, 0.5]]);
+});
+
 test('a missing task parent leaves the task as its own session', t => {
   const home = homeOf(t);
   put(home, 'orphan.jsonl', jl(header('orphan', { forkTrigger: 'task', parentSession: path.join(home, 'missing.jsonl') }), reply('00000001')));

@@ -708,6 +708,7 @@ function readOmp(home) {
   // Keep the physical header check and the usage scan on the same open file.
   const needles = [Buffer.from('"usage"'), Buffer.from('"title"')];
   const num = n => Number.isFinite(n) && n > 0 ? n : 0;
+  const known = new Set(files);
   for (const file of files.sort()) {
     try { source.bytes += fs.statSync(file).size; } catch (e) { error(e); continue; }
     source.files++;
@@ -743,8 +744,13 @@ function readOmp(home) {
       if (!h) return false;
       // Only a task's subagent belongs to its parent. A /fork or resumed copy also names
       // parentSession but is a session of its own; the start time drops its copied usage.
-      const sub = h.forkTrigger === 'task';
-      const parent = sub && typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
+      // Older versions wrote no forkTrigger (the oldest not even a parent path), but kept a
+      // task's file in a folder named after its parent's file; a fork sits beside its parent.
+      const named = typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
+      const folder = path.dirname(file) + '.jsonl';
+      const older = h.forkTrigger === undefined && known.has(folder);
+      const sub = h.forkTrigger === 'task' || older;
+      const parent = older ? folder : sub ? named : null;
       // Newer versions also keep the title in the header. A later title record replaces it.
       const title = typeof h.title === 'string' && h.title.trim() ? h.title.trim() : null;
       const start = typeof h.timestamp === 'string' ? Date.parse(h.timestamp) : NaN;
