@@ -29,7 +29,6 @@
 //                       $XDG_CACHE_HOME/copilot), when --home is not given; LOCALAPPDATA and
 //                       XDG_CACHE_HOME too
 //   XDG_DATA_HOME, OPENCODE_DB  OpenCode's data root and database override, when --home is not given
-//   PI_CODING_AGENT_DIR  OMP's agent directory (default <home>/.omp/agent), even with --home
 //   HERDR_USAGE_SQLITE  empty: node:sqlite or sqlite3 on PATH. Tests can force "cli", "none" or
 //                       a JSON command array (program and initial arguments) for the sqlite3 CLI.
 //   HERDR_USAGE_DOCKER  the command run in place of `docker`, as a JSON array whose first item is the
@@ -697,7 +696,8 @@ function ompHeader(chunk) {
 }
 
 function readOmp(home) {
-  const dir = path.resolve(process.env.PI_CODING_AGENT_DIR || path.join(home, '.omp', 'agent'), 'sessions');
+  // Not PI_CODING_AGENT_DIR: Pi reads it too, and its sessions would count as OMP's.
+  const dir = path.join(home, '.omp', 'agent', 'sessions');
   const source = { agent: 'omp', where: 'host', box: null, files: 0, bytes: 0 };
   const error = e => { source.error ??= firstLine(e.message); };
   const files = [], sessions = new Map();
@@ -723,11 +723,14 @@ function readOmp(home) {
       const m = helper ? e : e?.type === 'message' && e.message?.role === 'assistant' ? e.message : null;
       const u = m?.usage;
       if (!u || typeof u !== 'object' || Array.isArray(u) || typeof e.id !== 'string' || !e.id) return;
-      const ts = Date.parse(e.timestamp);
-      if (!Number.isFinite(ts)) return;
+      const at = Date.parse(e.timestamp);
+      if (!Number.isFinite(at)) return;
+      // A reply is dated when its request started, as `omp stats` does. The entry is written
+      // when the reply ends, which can fall on the next day.
+      const ts = !helper && Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : at;
       const model = typeof m.model === 'string' && m.model ? m.model : 'unknown';
       // OMP already counts reasoning in output. The four counters sum to totalTokens.
-      s.messages.push({ id: e.id, ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
+      s.messages.push({ id: e.id, at, ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
         cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1 });
     }, error, chunk => {
       const h = ompHeader(chunk);
@@ -736,7 +739,9 @@ function readOmp(home) {
       // parentSession but is a session of its own; deduplication drops its copied usage.
       const sub = h.forkTrigger === 'task';
       const parent = sub && typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
-      s = { id: h.id, dir: h.cwd, parent, sub, title: null, messages: [], start: Date.parse(h.timestamp) };
+      // Newer versions also keep the title in the header. A later title record replaces it.
+      const title = typeof h.title === 'string' && h.title.trim() ? h.title.trim() : null;
+      s = { id: h.id, dir: h.cwd, parent, sub, title, messages: [], start: Date.parse(h.timestamp) };
       sessions.set(file, s);
       return true;
     });
@@ -747,7 +752,7 @@ function readOmp(home) {
   for (const s of [...sessions.values()].sort((a, b) => a.start - b.start)) {
     let kept = 0;
     for (const m of s.messages) {
-      const key = `${m.id}:${m.ts}:${m.model}`;
+      const key = `${m.id}:${m.at}:${m.model}`;
       if (seen.has(key)) continue;
       seen.add(key);
       s.messages[kept++] = m;

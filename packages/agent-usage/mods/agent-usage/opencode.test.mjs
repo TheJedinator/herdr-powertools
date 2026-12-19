@@ -93,7 +93,7 @@ function run(home, { args = [], env = {}, explicitHome = true, nodeArgs = [] } =
   const r = spawnSync(process.execPath, [...nodeArgs, collector, '--no-devcontainers', '--no-rg', '--now', String(now), '--no-state',
     ...(explicitHome ? ['--home', home] : []), ...args], {
     encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, COPILOT_HOME: '', COPILOT_CACHE_HOME: '',
-      XDG_CACHE_HOME: home, LOCALAPPDATA: home, XDG_DATA_HOME: '', OPENCODE_DB: '', PI_CODING_AGENT_DIR: '', HERDR_USAGE_SQLITE: '', ...env },
+      XDG_CACHE_HOME: home, LOCALAPPDATA: home, XDG_DATA_HOME: '', OPENCODE_DB: '', HERDR_USAGE_SQLITE: '', ...env },
   });
   assert.equal(r.status, 0, r.error?.message || r.stderr);
   assert.equal(r.stderr, '');

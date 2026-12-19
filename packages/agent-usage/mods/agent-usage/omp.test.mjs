@@ -30,9 +30,9 @@ function put(home, name, text, agentDir = path.join(home, '.omp', 'agent')) {
   fs.writeFileSync(file, text);
   return file;
 }
-function run(home, args = [], agentDir = '') {
+function run(home, args = [], env = {}) {
   return JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now), '--no-devcontainers',
-    '--no-state', '--no-rg', ...args], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', PI_CODING_AGENT_DIR: agentDir } }));
+    '--no-state', '--no-rg', ...args], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', ...env } }));
 }
 
 test('OMP counts output once and charges helper calls without adding a reply or a session on their day', t => {
@@ -111,11 +111,72 @@ test('--no-omp skips the source and lists it in off', t => {
   assert.equal(doc.took.files, 0);
 });
 
-test('PI_CODING_AGENT_DIR replaces the default directory even with --home', t => {
-  const home = homeOf(t), dir = path.join(home, 'custom profile');
-  put(home, 'default.jsonl', jl(header('default'), reply('00000001')));
-  put(home, 'custom.jsonl', jl(header('custom'), reply('00000002')), dir);
-  assert.deepEqual(run(home, [], dir).top.map(s => s.sessionId), ['custom']);
+test('Pi sessions under PI_CODING_AGENT_DIR never count as OMP', t => {
+  const home = homeOf(t), pi = path.join(home, '.pi', 'agent');
+  put(home, 'omp.jsonl', jl(header('omp'), reply('00000001')));
+  put(home, 'pi.jsonl', jl(header('pi'), reply('00000002')), pi);
+  assert.deepEqual(run(home, [], { PI_CODING_AGENT_DIR: pi }).top.map(s => s.sessionId), ['omp']);
+});
+
+test('a reply is dated when its request started, like omp stats', t => {
+  const home = homeOf(t);
+  const midnight = Date.parse('2026-11-24T00:00:00Z');
+  const late = reply('00000001', midnight + 16000);
+  late.message.timestamp = midnight - 2000;
+  put(home, 'late.jsonl', jl(header('late'), late));
+  assert.deepEqual(run(home).rows.map(r => [r.d, r.h, r.n]), [['2026-11-23', 23, 1]]);
+});
+
+test('the header title names the session until a title record replaces it', t => {
+  const home = homeOf(t);
+  put(home, 'a.jsonl', jl(header('a', { title: 'From header', titleSource: 'auto' }), reply('00000001')));
+  put(home, 'b.jsonl', jl(header('b', { title: 'Old', titleSource: 'auto' }), { type: 'title_change', title: 'New' }, reply('00000002')));
+  assert.deepEqual(run(home).top.map(s => [s.sessionId, s.title]).sort(), [['a', 'From header'], ['b', 'New']]);
+});
+
+// Records below keep the shape of real OMP 19.5–19.8 session files. Ids, folders, titles
+// and times are made up; the usage numbers are kept.
+const real = {
+  root: { type: 'session', version: 3, id: '01a28a2e-0000-7000-8000-000000000001', timestamp: '2026-11-24T09:24:09.854Z',
+    cwd: '/work/code/demo', title: 'Demo task', titleSource: 'auto' },
+  reply: { type: 'message', id: 'c569bd4c', parentId: 'b4442e14', timestamp: '2026-11-24T09:24:34.776Z',
+    message: { role: 'assistant', api: 'openai-codex-responses', provider: 'openai-codex', model: 'gpt-6.3-astra',
+      usage: { input: 15190, output: 187, cacheRead: 0, cacheWrite: 0, totalTokens: 15377,
+        cost: { input: 0.12152, output: 0.00748, cacheRead: 0, cacheWrite: 0, total: 0.129 }, premiumRequests: 0 },
+      stopReason: 'toolUse', timestamp: Date.parse('2026-11-24T09:24:30.159Z') } },
+  title: { type: 'model_usage', id: '31472149', parentId: 'b4442e14', timestamp: '2026-11-24T09:24:36.823Z',
+    runtime: { version: '19.8.2' }, purpose: 'title-fork', api: 'openai-codex-responses', provider: 'openai-codex', model: 'gpt-6.3-astra',
+    usage: { input: 581, output: 35, cacheRead: 15187, cacheWrite: 0, totalTokens: 15803,
+      cost: { input: 0.004648, output: 0.0014, cacheRead: 0.0060748, cacheWrite: 0, total: 0.0121228 }, premiumRequests: 0 },
+    stopReason: 'stop', duration: 2078.04, ttft: 1556.85, activeLeafId: 'b9f25dd9' },
+  // 19.5.1 had no price for this model yet and wrote zero; `omp stats` reprices it later.
+  unpriced: { type: 'message', id: 'de5be40a', timestamp: '2026-11-24T10:55:42.521Z', runtime: { version: '19.5.1' },
+    message: { role: 'assistant', provider: 'openai-codex', model: 'gpt-6.3-astra',
+      usage: { input: 141951, output: 196, cacheRead: 0, cacheWrite: 0, totalTokens: 142147,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, premiumRequests: 0 },
+      stopReason: 'toolUse', timestamp: Date.parse('2026-11-24T10:55:35.094Z') } },
+};
+
+test('anonymized real sessions: a task, a resumed copy and an unpriced old reply', t => {
+  const home = homeOf(t);
+  const root = put(home, 'root.jsonl', jl(real.root, real.reply, real.title, real.unpriced));
+  put(home, 'root/Worker.jsonl', jl({ type: 'title', v: 1, title: '', updatedAt: '2026-11-24T09:30:00.000Z' },
+    { ...real.root, id: '01a28a2e-0000-7000-8000-000000000002', timestamp: '2026-11-24T09:30:00.000Z', title: undefined,
+      titleSource: undefined, parentSession: root, forkTrigger: 'task' },
+    { ...real.reply, id: '9a0b1c2d', timestamp: '2026-11-24T09:31:00.000Z' }));
+  // A resumed session copies the original's lines byte for byte and adds its own.
+  put(home, 'copy.jsonl', jl({ ...real.root, id: '01a28a2e-0000-7000-8000-000000000003', timestamp: '2026-11-24T11:00:00.000Z',
+    parentSession: root, providerPromptCacheKey: 'demo', seanceSource: 'demo' }, real.reply, real.title, real.unpriced,
+    { ...real.reply, id: '0f1e2d3c', timestamp: '2026-11-24T11:05:00.000Z' }));
+  const doc = run(home);
+  const replies = doc.rows.reduce((n, r) => n + r.n, 0);
+  const tokens = doc.rows.reduce((n, r) => n + r.in + r.out + r.cr + r.cw, 0);
+  // Four distinct replies and one helper call, each counted once.
+  assert.equal(replies, 4);
+  assert.equal(tokens, 15377 * 3 + 15803 + 142147);
+  assert.deepEqual(doc.rows.filter(r => r.sub).map(r => r.n), [1]);
+  assert.deepEqual(doc.rows.filter(r => r.cost === null).map(r => r.n), [1]);
+  assert.deepEqual(doc.top.map(s => [s.title, s.n]).sort(), [['Demo task', 1], ['Demo task', 3]]);
 });
 
 test('malformed lines, non-assistant messages and unrelated JSONL do not contribute usage', t => {

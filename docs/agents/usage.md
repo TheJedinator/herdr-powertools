@@ -118,9 +118,9 @@ A subscription is (provider, account). A reading that knows its account carries 
 
 ## OMP (oh-my-pi)
 
-- `readOmp()` walks `~/.omp/agent/sessions` recursively. `PI_CODING_AGENT_DIR` replaces `~/.omp/agent` even with `--home`. `--no-omp` and limits polls skip the files. OMP supplies usage only, separate from Pi quota files.
-- Look for a `session` header in the first five lines. A `title` can come first. Keep the last nonempty `title` or `title_change`. Map the header’s `cwd` with a separate project mapper so other agents keep their project keys.
-- Count each assistant reply once across files by entry ID, timestamp and model. Short IDs alone can collide. `model_usage` adds tokens and cost but zero replies and no daily session. Output already includes reasoning. Keep positive `usage.cost.total` in USD. Otherwise show “no price”.
+- `readOmp()` walks `<home>/.omp/agent/sessions` recursively. It does not read `PI_CODING_AGENT_DIR`: Pi reads the same variable, and its sessions would count as OMP's. `--no-omp` and limits polls skip the files. OMP supplies usage only, separate from Pi quota files.
+- Look for a `session` header in the first five lines. A `title` can come first. Start from the header's `title`, then keep the last nonempty `title` or `title_change`. Map the header’s `cwd` with a separate project mapper so other agents keep their project keys.
+- Count each assistant reply once across files by entry ID, entry timestamp and model. Short IDs alone can collide. A resumed or forked file copies the original's lines byte for byte. Date a reply by `message.timestamp` (request start), as `omp stats` does, else by the entry. `model_usage` adds tokens and cost but zero replies and no daily session. Output already includes reasoning. Keep positive `usage.cost.total` in USD. Otherwise show “no price”: older OMP versions wrote zero for models they could not price yet.
 - Mark `forkTrigger: "task"` as subagent usage. For those sessions only, follow `parentSession` paths within the scan for daily counts and Biggest sessions. Stop at a missing parent and guard against cycles. A `/fork` or resumed copy also names `parentSession` but stays a session of its own; deduplication drops its copied replies. Tokens stay in the folder where the call ran.
 - `omp.test.mjs` covers session files, forks, nested tasks, worktrees, switches and the OMP model group.
 
