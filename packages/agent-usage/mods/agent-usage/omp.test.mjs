@@ -82,6 +82,21 @@ test('an older task without forkTrigger is known by its folder, a fork beside it
   assert.deepEqual(doc.top.map(s => [s.sessionId, s.n, s.sub]).sort(), [['fork', 1, 0], ['main', 3, 0.6667]]);
 });
 
+test('an older task stays a task in saved history while its parent file is gone', t => {
+  const home = homeOf(t), state = path.join(home, 'state'), old = now - 15 * 86400000;
+  const parentText = jl(header('main', { timestamp: date(old - 60000) }));
+  const root = put(home, 'root.jsonl', parentText);
+  put(home, 'root/Worker.jsonl', jl(header('older-task', { timestamp: date(old - 60000), parentSession: root }), reply('00000001', old)));
+  const scan = () => JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now),
+    '--no-devcontainers', '--no-rg', '--state', state], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }))
+    .rows.map(r => [r.sub, r.n, r.cost]);
+  assert.deepEqual(scan(), [[true, 1, 0.25]]);
+  fs.rmSync(root);
+  assert.deepEqual(scan(), [[true, 1, 0.25]]);
+  fs.writeFileSync(root, parentText);
+  assert.deepEqual(scan(), [[true, 1, 0.25]]);
+});
+
 test('a charge without tokens still counts', t => {
   const home = homeOf(t);
   put(home, 'charge.jsonl', jl(header('charge'), reply('00000001', now,
