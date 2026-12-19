@@ -701,6 +701,7 @@ function readOmp(home) {
   const source = { agent: 'omp', where: 'host', box: null, files: 0, bytes: 0 };
   const error = e => { source.error ??= firstLine(e.message); };
   const files = [], sessions = new Map();
+  let copies = 0;
   try {
     if (!fs.statSync(dir, { throwIfNoEntry: false })) return null;
     walk(dir, files, error);
@@ -724,25 +725,24 @@ function readOmp(home) {
       const u = m?.usage;
       if (!u || typeof u !== 'object' || Array.isArray(u) || typeof e.id !== 'string' || !e.id) return;
       const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
-      // A resumed or forked file starts with copies of the original's lines, all written
-      // before its own header. They belong to the original, even after it is deleted, so
-      // settled history never counts them twice.
-      if (!Number.isFinite(at) || at < s.start) return;
+      if (!Number.isFinite(at)) return;
       // A reply is dated when its request started, as `omp stats` does. The entry is written
       // when the reply ends, which can fall on the next day.
       const ts = !helper && Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : at;
       const model = typeof m.model === 'string' && m.model ? m.model : 'unknown';
       // OMP already counts reasoning in output. Codex web-search helpers report a larger
       // totalTokens without saying which counter holds the rest; `omp stats` keeps the four too.
+      // A resumed or forked file starts with copies of the original's lines, all written
+      // before its own header.
       const r = { ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
-        cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1 };
+        cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1, id: e.id, at, copy: at < s.start };
       // A failed or aborted call with no tokens and no charge is no activity, as for OpenCode.
-      if (r.in || r.out || r.cr || r.cw || r.cost !== null) s.messages.push(r);
+      if (r.in || r.out || r.cr || r.cw || r.cost !== null) { s.messages.push(r); if (r.copy) copies++; }
     }, error, chunk => {
       const h = ompHeader(chunk);
       if (!h) return false;
       // Only a task's subagent belongs to its parent. A /fork or resumed copy also names
-      // parentSession but is a session of its own; the start time drops its copied usage.
+      // parentSession but is a session of its own; the copy pass below drops its copied usage.
       // Older versions wrote no forkTrigger (the oldest not even a parent path), but kept a
       // task's file in a folder named after its parent's file, below the project folder; a fork
       // sits beside its parent. Decide by that place alone, so deleting the parent later cannot
@@ -758,6 +758,31 @@ function readOmp(home) {
       sessions.set(file, s);
       return true;
     });
+  }
+  // A copied line counts only where no file holds it as its own: the original may be gone,
+  // before or after its day settles. A copy sits in its original's folder, so the same day's
+  // saved row and a later scan keep the larger, never both. Short ids alone collide, so the
+  // key also takes the line's write time and model.
+  if (copies) {
+    const key = m => `${m.id}:${m.at}:${m.model}`;
+    const seen = new Set();
+    for (const s of sessions.values()) for (const m of s.messages) if (!m.copy) seen.add(key(m));
+    for (const s of sessions.values()) {
+      s.messages = s.messages.filter(m => {
+        if (!m.copy) return true;
+        const k = key(m);
+        if (seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+    }
+  }
+  // Tasks whose parent file is gone share a stand-in root, so siblings stay one session and the
+  // returning parent leaves the saved count as it was.
+  for (const s of [...sessions.values()]) {
+    if (s.sub && s.parent && !sessions.has(s.parent)) {
+      sessions.set(s.parent, { id: path.basename(s.parent, '.jsonl'), dir: s.dir, parent: null, sub: false, title: s.title, messages: [], start: s.start });
+    }
   }
   return { sessions, source };
 }

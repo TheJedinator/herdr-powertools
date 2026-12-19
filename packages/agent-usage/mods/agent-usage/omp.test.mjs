@@ -104,12 +104,22 @@ test('a charge without tokens still counts', t => {
   assert.deepEqual(run(home).rows.map(r => [r.n, r.cost]), [[1, 0.5]]);
 });
 
-test('a missing task parent leaves the task as its own session', t => {
-  const home = homeOf(t);
-  put(home, 'orphan.jsonl', jl(header('orphan', { forkTrigger: 'task', parentSession: path.join(home, 'missing.jsonl') }), reply('00000001')));
-  const doc = run(home);
-  assert.equal(doc.rows[0].sub, true);
-  assert.equal(doc.top[0].sessionId, 'orphan');
+test('tasks of a missing parent stay one session, also after the parent returns', t => {
+  const home = homeOf(t), state = path.join(home, 'state'), old = now - 15 * 86400000;
+  const parentFile = path.join(home, '.omp', 'agent', 'sessions', 'demo', 'root.jsonl');
+  const task = (id, ts) => jl(header(id, { timestamp: date(old - 60000), forkTrigger: 'task', parentSession: parentFile, title: 'Task ' + id }), reply(id, ts));
+  put(home, 'root/a.jsonl', task('0000000a', old));
+  put(home, 'root/b.jsonl', task('0000000b', old + 1000));
+  const scan = () => JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now),
+    '--no-devcontainers', '--no-rg', '--state', state], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }));
+  let doc = scan();
+  assert.deepEqual(doc.rows.map(r => [r.sub, r.n]), [[true, 2]]);
+  assert.deepEqual(doc.sessions.map(s => s.n), [1]);
+  assert.deepEqual(doc.top.map(s => [s.sessionId, s.n, s.title]), [['root', 2, 'Task 0000000a']]);
+  put(home, 'root.jsonl', jl(header('main', { timestamp: date(old - 120000) })));
+  doc = scan();
+  assert.deepEqual(doc.sessions.map(s => s.n), [1]);
+  assert.deepEqual(doc.top.map(s => [s.sessionId, s.n]), [['main', 2]]);
 });
 
 test('a fork keeps distinct timestamps with the same short id but not copied usage', t => {
@@ -162,7 +172,7 @@ test('a resumed copy never counts the original again once saved history outlives
   const home = homeOf(t), state = path.join(home, 'state');
   const day = 86400000, old = now - 15 * day;
   const original = put(home, 'original.jsonl', jl(header('original', { timestamp: date(old - 60000) }), reply('00000001', old)));
-  put(home, 'copy.jsonl', jl(header('copy', { timestamp: date(old + 60000), cwd: '/work/other' }), reply('00000001', old),
+  put(home, 'copy.jsonl', jl(header('copy', { timestamp: date(old + 60000) }), reply('00000001', old),
     reply('00000002', old + 120000)));
   const tokens = () => JSON.parse(execFileSync(process.execPath, [collector, '--home', home, '--now', String(now),
     '--no-devcontainers', '--no-rg', '--state', state], { encoding: 'utf8', env: { ...process.env, TZ: 'UTC' } }))
@@ -170,6 +180,16 @@ test('a resumed copy never counts the original again once saved history outlives
   assert.equal(tokens(), 80);
   fs.rmSync(original);
   assert.equal(tokens(), 80);
+});
+
+test('a copied reply still counts, once, when its original is gone before its day settles', t => {
+  const home = homeOf(t);
+  const copied = reply('00000001', now - 60000);
+  const copy = id => jl(header(id, { timestamp: date(now - 30000) }), copied, reply(id === 'one' ? '00000002' : '00000003'));
+  put(home, 'one.jsonl', copy('one'));
+  put(home, 'two.jsonl', copy('two'));
+  const doc = run(home);
+  assert.deepEqual(doc.rows.reduce(([n, cost], r) => [n + r.n, cost + r.cost], [0, 0]), [3, 0.75]);
 });
 
 test('a reply is dated when its request started, like omp stats', t => {
