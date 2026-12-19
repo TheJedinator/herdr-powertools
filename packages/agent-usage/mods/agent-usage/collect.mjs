@@ -734,8 +734,10 @@ function readOmp(home) {
       const model = typeof m.model === 'string' && m.model ? m.model : 'unknown';
       // OMP already counts reasoning in output. Codex web-search helpers report a larger
       // totalTokens without saying which counter holds the rest; `omp stats` keeps the four too.
-      s.messages.push({ ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
-        cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1 });
+      const r = { ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
+        cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1 };
+      // A failed or aborted call with no tokens and no charge is no activity, as for OpenCode.
+      if (r.in || r.out || r.cr || r.cw || r.cost !== null) s.messages.push(r);
     }, error, chunk => {
       const h = ompHeader(chunk);
       if (!h) return false;

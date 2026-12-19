@@ -204,6 +204,21 @@ test('anonymized real sessions: a task, a resumed copy and an unpriced old reply
   assert.deepEqual(doc.top.map(s => [s.title, s.n]).sort(), [['Demo task', 1], ['Demo task', 3]]);
 });
 
+test('calls without tokens or charge add no reply, row or session, but partial usage stays', t => {
+  const home = homeOf(t);
+  const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
+  const failed = reply('00000001', now, none);
+  failed.message.stopReason = 'error';
+  const aborted = reply('00000002', now, { ...usage, input: 30, output: -5, cacheRead: 'x', cacheWrite: 0, cost: { total: 0 } });
+  aborted.message.stopReason = 'aborted';
+  put(home, 'empty.jsonl', jl(header('empty'), failed, { ...helper, timestamp: date(now), usage: none }));
+  put(home, 'partial.jsonl', jl(header('partial'), aborted));
+  const doc = run(home);
+  assert.deepEqual(doc.rows.map(r => [r.n, r.in, r.out, r.cr, r.cw, r.cost]), [[1, 30, 0, 0, 0, null]]);
+  assert.deepEqual(doc.top.map(s => s.sessionId), ['partial']);
+  assert.deepEqual(doc.sessions.map(s => s.n), [1]);
+});
+
 test('malformed lines, non-assistant messages and unrelated JSONL do not contribute usage', t => {
   const home = homeOf(t);
   put(home, 'other.jsonl', jl({ type: 'title', title: 'Other' }, reply('00000001')));
