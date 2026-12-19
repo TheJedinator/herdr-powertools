@@ -198,6 +198,16 @@ test('a missing middle task keeps its child under the surviving root, also after
   assert.deepEqual(scan(), [1]);
 });
 
+test('two missing middle tasks still lead their children to the surviving root', t => {
+  const home = homeOf(t);
+  put(home, 'root.jsonl', jl(header('main'), reply('00000001')));
+  put(home, 'root/m/n/leaf.jsonl', jl(header('leaf'), reply('00000002')));
+  put(home, 'root/m/n/sibling.jsonl', jl(header('sibling'), reply('00000003')));
+  const doc = run(home);
+  assert.deepEqual(doc.top.map(s => [s.sessionId, s.n]), [['main', 3]]);
+  assert.deepEqual(doc.sessions.map(s => s.n), [1]);
+});
+
 test('a missing root takes its project folder cwd, not its task cwd', t => {
   const home = homeOf(t);
   put(home, 'other.jsonl', jl(header('other')));

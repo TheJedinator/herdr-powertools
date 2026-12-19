@@ -773,8 +773,10 @@ function readOmp(home) {
   for (const s of [...sessions.values()]) {
     let child = s, p = s.sub ? s.parent : null;
     while (p && !sessions.has(p)) {
-      const rel = path.relative(dir, p).split(path.sep);
-      const inside = rel[0] !== '..' && !path.isAbsolute(rel[0]);
+      // Across Windows drives or shares the relative path stays absolute.
+      const relPath = path.relative(dir, p);
+      const rel = relPath.split(path.sep);
+      const inside = rel[0] !== '..' && !path.isAbsolute(relPath);
       const up = inside && rel.length > 2 ? path.dirname(p) + '.jsonl' : null;
       child = { id: path.basename(p, '.jsonl'), dir: (inside && folderCwd.get(rel[0])) || child.dir, parent: up,
         sub: up !== null, title: child.title, messages: [], start: child.start };
