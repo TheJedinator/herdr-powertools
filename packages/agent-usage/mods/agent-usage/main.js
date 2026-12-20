@@ -202,7 +202,9 @@ const kindOf = (a) => {
   const name = (a?.app ?? "").toLowerCase();
   if (key === "antigravity" || /\b(agy|antigravity)\b/.test(name)) return "agy";
   if (name === "omp" || name.includes("oh-my-pi")) return "omp";
-  return AGENT_IDS.find((id) => id !== "agy" && id !== "omp" && name.includes(id)) ?? null;
+  if (key === "pi" || name === "pi" || /\bpi-coding-agent\b/.test(name)) return "pi";
+  return AGENT_IDS.find((id) => !["agy", "omp", "pi", "yukon"].includes(id) && name.includes(id))
+    ?? (name.includes("yukon") ? "yukon" : name === "opencode" || name.includes("opencode") ? "opencode" : null);
 };
 // A limit's window: Copilot's month (its view has `month`), else a week.
 const windowOf = (w) => (w?.month ? w.end - (w.windowStart ?? w.start) : WEEK_MS);

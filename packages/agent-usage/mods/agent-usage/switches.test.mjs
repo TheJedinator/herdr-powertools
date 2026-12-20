@@ -144,7 +144,8 @@ test("a live agent's known program key wins, with its reported app as a fallback
   assert.equal(kindOf({ app: "wrapper-oh-my-pi" }), "omp");
   assert.equal(kindOf({ app: "composer" }), null);
   assert.equal(kindOf({ program: { key: "agent" }, app: "claude-code" }), "claude");
-  for (const app of ["pi", "cursor", "gemini"]) assert.equal(kindOf({ program: { key: app }, app }), null);
+  assert.equal(kindOf({ program: { key: "pi" }, app: "pi" }), "pi");
+  for (const app of ["cursor", "gemini"]) assert.equal(kindOf({ program: { key: app }, app }), null);
 });
 
 test("every host runs the collector from a file locally and through runRemote on connected machines", async () => {

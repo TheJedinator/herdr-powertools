@@ -192,7 +192,7 @@ const CLAUDE_NEEDLES = ['"usage":{', '"type":"cost-state"', '"type":"ai-title"']
 const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type":"token_count"'];
 const COPILOT_NEEDLES = ['"type":"assistant.message"', '"type":"session.model_change"', '"type":"session.shutdown"', '"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
 const NEEDLES = { claude: CLAUDE_NEEDLES, codex: CODEX_NEEDLES, copilot: COPILOT_NEEDLES };
-const AGENTS = [...Object.keys(NEEDLES), 'opencode', 'omp', 'agy'];
+const AGENTS = [...Object.keys(NEEDLES), 'opencode', 'yukon', 'omp', 'pi', 'agy'];
 
 // ---------------------------------------------------------------- arguments
 
@@ -453,10 +453,10 @@ function findSources(home, copilotHome = path.join(home, '.copilot'), off = []) 
 
 // ---------------------------------------------------------------- OpenCode, on the host
 
-function openCodeFile(home, useEnv) {
+function openCodeFile(home, useEnv, agent = 'opencode') {
   const root = (useEnv && process.env.XDG_DATA_HOME) || path.join(home, '.local', 'share');
-  const file = useEnv && process.env.OPENCODE_DB;
-  return path.resolve(root, 'opencode', file && file !== ':memory:' ? file : 'opencode.db');
+  const file = useEnv && (agent === 'yukon' ? process.env.YUKON_DB : process.env.OPENCODE_DB);
+  return path.resolve(root, agent, file && file !== ':memory:' ? file : 'opencode.db');
 }
 
 function hasWalSidecars(file) {
@@ -609,8 +609,8 @@ function openCodeDirAt(s, ts, seq) {
   return lo ? moves[lo - 1].dir : moves[0].previous ?? s.dir;
 }
 
-async function readOpenCode(file) {
-  const source = { agent: 'opencode', where: 'host' };
+async function readOpenCode(file, agent = 'opencode') {
+  const source = { agent, where: 'host' };
   try {
     const stat = fs.statSync(file, { throwIfNoEntry: false });
     if (!stat?.isFile()) return null;
@@ -677,6 +677,95 @@ async function readOpenCode(file) {
   } catch (e) {
     return { source: { ...source, error: firstLine(e.message) } };
   }
+}
+
+// ---------------------------------------------------------------- Pi, on the host
+
+// The session headers of Pi's session files. A top-level session sits at
+// <sessions>/<project>/<file>.jsonl; pi-subagents keeps child sessions under
+// <sessions>/<project>/<parent-file>/<runId>/run-N/session.jsonl with the parent's file in
+// `parentSession`. A /fork also names `parentSession` but sits beside its parent: it is a
+// session of its own. Fleet children live outside this tree, so their usage reaches the parent
+// only as `usage` entries with kind "subagent".
+function piHeader(file) {
+  let text;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(1 << 16);
+      const n = fs.readSync(fd, buf, 0, buf.length, 0);
+      text = buf.toString('utf8', 0, n);
+    } finally { fs.closeSync(fd); }
+  } catch { return null; }
+  const line = text.split('\n', 1)[0];
+  try {
+    const h = JSON.parse(line);
+    return h?.type === 'session' && typeof h.id === 'string' && h.id && typeof h.cwd === 'string' && h.cwd ? h : null;
+  } catch { return null; }
+}
+
+function readPi(home) {
+  const dir = path.join(home, '.pi', 'agent', 'sessions');
+  const source = { agent: 'pi', where: 'host', box: null, files: 0, bytes: 0 };
+  const error = e => { source.error ??= firstLine(e.message); };
+  const files = [], sessions = new Map();
+  try {
+    if (!fs.statSync(dir, { throwIfNoEntry: false })) return null;
+    walk(dir, files, error);
+  } catch (e) { error(e); }
+  const needles = [Buffer.from('"usage"'), Buffer.from('"role":"assistant"'), Buffer.from('"session_info"')];
+  const num = n => Number.isFinite(n) && n > 0 ? n : 0;
+  for (const file of files.sort()) {
+    try { source.bytes += fs.statSync(file).size; } catch (e) { error(e); continue; }
+    const h = piHeader(file);
+    if (!h) continue;
+    source.files++;
+    const parentFile = typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
+    const parentBase = parentFile ? parentFile.replace(/\.jsonl$/, '') + path.sep : null;
+    // A child session of pi-subagents sits under <parent-file-without-.jsonl>/; a /fork sits beside it.
+    const sub = Boolean(parentFile) && path.resolve(file).startsWith(parentBase);
+    const parent = sub ? parentFile : null;
+    const start = typeof h.timestamp === 'string' ? Date.parse(h.timestamp) : NaN;
+    const s = { id: h.id, dir: h.cwd, parent, sub, title: typeof h.title === 'string' && h.title.trim() ? h.title.trim() : null, messages: [], models: new Map(), start: Number.isFinite(start) ? start : -Infinity };
+    sessions.set(file, s);
+    scanFile(file, needles, line => {
+      let e;
+      try { e = JSON.parse(line); } catch { return; }
+      if (e?.type === 'session_info') {
+        if (typeof e.name === 'string' && e.name.trim()) s.title = e.name.trim();
+        return;
+      }
+      // A session's `usage` entry records model-attributed usage that its messages do not carry
+      // (subagents credited to this session, Herdr helper calls, cache warmers): no reply.
+      const helper = e?.type === 'usage';
+      const m = helper ? e : e?.type === 'message' && e.message?.role === 'assistant' ? e.message : null;
+      const u = m?.usage;
+      if (!u || typeof u !== 'object' || Array.isArray(u)) return;
+      const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+      const msgTs = !helper && Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : NaN;
+      const ts = Number.isFinite(msgTs) ? msgTs : at;
+      if (!Number.isFinite(ts)) return;
+      // A resumed or forked file copies earlier entries before its own start; they belong elsewhere.
+      if (ts < s.start) return;
+      const model = typeof m.model === 'string' && m.model ? m.model : 'unknown';
+      const cost = num(u.cost?.total) || null;
+      const r = { ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
+        cw: num(u.cacheWrite), cost, count: helper ? 0 : 1 };
+      if (!r.in && !r.out && !r.cr && !r.cw && r.cost === null) return;
+      s.messages.push(r);
+      if (!helper) used(s.models, r, cost);
+    }, error);
+  }
+  // A child session whose parent file is gone still names its parent in the root's session,
+  // so its usage stays one session and the parent's title and folder still apply.
+  for (const s of [...sessions.values()]) {
+    if (s.parent && !sessions.has(s.parent)) {
+      const ph = piHeader(s.parent);
+      const id = ph?.id || path.basename(s.parent, '.jsonl');
+      sessions.set(s.parent, { id, dir: ph?.cwd || s.dir, parent: null, sub: false, title: null, messages: [], models: new Map(), start: s.start });
+    }
+  }
+  return { sessions, source };
 }
 
 // ---------------------------------------------------------------- OMP (oh-my-pi), on the host
@@ -2341,7 +2430,7 @@ function copilotReading(points, now, stateDir = null) {
   return { at: q.ts, cacheKey: q.cacheKey, unlimited: q.unlimited, resets: q.resets, start: q.resets === null ? null : monthBefore(q.resets), pct, entitlement: q.entitlement, ...(q.free && { free: q.free }) };
 }
 
-function finish(col, sources, home, now, evals = null, cpCache = [], openCode, agy = [], omp) {
+function finish(col, sources, home, now, evals = null, cpCache = [], openCode, agy = [], omp, pi, yukon) {
   const today = localParts(now).d;
   const hourlyFrom = dayShift(today, -(HOURLY_DAYS - 1));
   const wt = herdrWorktrees(home);
@@ -2753,13 +2842,13 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode, a
 
   // A reply counts in its own folder. Its daily session counts in the root's folder at that
   // time, even if only a child replied. Biggest sessions shows the root's current folder.
-  for (const [agent, records] of [['opencode', openCode], ['omp', omp]]) {
+  for (const [agent, records] of [['opencode', openCode], ['yukon', yukon], ['omp', omp], ['pi', pi]]) {
     if (!records?.size) continue;
     // Resolve each agent's worktrees without changing another agent's project split.
     const dirs = new Set();
     for (const s of records.values()) {
       if (s.dir) dirs.add(s.dir);
-      if (agent !== 'opencode') continue;
+      if (agent !== 'opencode' && agent !== 'yukon') continue;
       for (const move of s.locations ?? []) {
         dirs.add(move.dir);
         if (move.previous) dirs.add(move.previous);
@@ -3998,7 +4087,7 @@ function cmp(a, b) {
   return 0;
 }
 
-const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-opencode] [--no-omp] [--no-agy] [--no-quotas] [--docker-timeout <ms>] [--pretty] [--limits | --agy-limits] [--agy-quota-network] [--copilot-quota-network] [--codex-quota-network]\n`;
+const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-opencode] [--no-yukon] [--no-omp] [--no-pi] [--no-agy] [--no-quotas] [--docker-timeout <ms>] [--pretty] [--limits | --agy-limits] [--agy-quota-network] [--copilot-quota-network] [--codex-quota-network]\n`;
 
 async function main(argv) {
   const t0 = Date.now();
@@ -4103,10 +4192,12 @@ async function main(argv) {
   }
 
   const openCode = on('opencode') ? await readOpenCode(openCodeFile(home, !opt.home)) : null;
+  const yukon = on('yukon') ? await readOpenCode(openCodeFile(home, !opt.home, 'yukon'), 'yukon') : null;
   const omp = on('omp') ? readOmp(home) : null;
+  const pi = on('pi') ? readPi(home) : null;
   const agy = on('agy') ? await readAgy(home, stateDir, now) : null;
   const res = finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
-    cpCache, openCode?.sessions, agy?.transcripts, omp?.sessions);
+    cpCache, openCode?.sessions, agy?.transcripts, omp?.sessions, pi?.sessions, yukon?.sessions);
   const limits = on('claude') ? claudeLimits(home) : null;
   let codex = res.codexLimits;
   if (codex) {
@@ -4169,14 +4260,16 @@ async function main(argv) {
     took: {
       ms: Date.now() - t0,
       via: useRg ? 'rg' : 'node',
-      files: sources.reduce((a, s) => a + s.files.length, openCode?.source.files ?? 0) + (agy?.source.files ?? 0) + (omp?.source.files ?? 0),
-      bytes: sources.reduce((a, s) => a + s.bytes, openCode?.source.bytes ?? 0) + (agy?.source.bytes ?? 0) + (omp?.source.bytes ?? 0),
+      files: sources.reduce((a, s) => a + s.files.length, openCode?.source.files ?? 0) + (agy?.source.files ?? 0) + (omp?.source.files ?? 0) + (pi?.source.files ?? 0) + (yukon?.source.files ?? 0),
+      bytes: sources.reduce((a, s) => a + s.bytes, openCode?.source.bytes ?? 0) + (agy?.source.bytes ?? 0) + (omp?.source.bytes ?? 0) + (pi?.source.bytes ?? 0) + (yukon?.source.bytes ?? 0),
       lines: col.lines,
       bad: col.bad,
       sources: [
         ...sources.filter((s) => s.files.length).map((s) => ({ agent: s.agent, where: s.where, box: s.box, files: s.files.length, bytes: s.bytes, ...(s.via ? { via: s.via } : {}) })),
         ...(openCode ? [openCode.source] : []),
+        ...(yukon ? [yukon.source] : []),
         ...(omp ? [omp.source] : []),
+        ...(pi ? [pi.source] : []),
         ...(agy ? [agy.source] : []),
         ...(dk?.entries ?? []),
       ],
