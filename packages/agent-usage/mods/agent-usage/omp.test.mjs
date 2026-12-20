@@ -160,10 +160,10 @@ test('Pi sessions under PI_CODING_AGENT_DIR never count as OMP, with or without 
   const home = homeOf(t), pi = path.join(home, '.pi', 'agent');
   put(home, 'omp.jsonl', jl(header('omp'), reply('00000001')));
   put(home, 'pi.jsonl', jl(header('pi'), reply('00000002')), pi);
-  assert.deepEqual(run(home, [], { PI_CODING_AGENT_DIR: pi }).top.map(s => s.sessionId), ['omp']);
+  assert.deepEqual(run(home, ['--no-pi'], { PI_CODING_AGENT_DIR: pi }).top.map(s => s.sessionId), ['omp']);
   // The usual launch has no --home, where other sources honor their environment overrides.
   const doc = JSON.parse(execFileSync(process.execPath, [collector, '--now', String(now), '--no-devcontainers', '--no-state',
-    '--no-rg', '--no-claude', '--no-codex', '--no-copilot', '--no-opencode', '--no-agy', '--no-quotas'],
+    '--no-rg', '--no-claude', '--no-codex', '--no-copilot', '--no-opencode', '--no-pi', '--no-agy', '--no-quotas'],
   { encoding: 'utf8', env: { ...process.env, TZ: 'UTC', HOME: home, USERPROFILE: home, PI_CODING_AGENT_DIR: pi } }));
   assert.deepEqual(doc.top.map(s => s.sessionId), ['omp']);
 });
