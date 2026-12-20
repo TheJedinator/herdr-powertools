@@ -1,4 +1,4 @@
-// collect.mjs: Claude Code, Codex, Copilot, OpenCode, Antigravity CLI and local subscription
+// collect.mjs: Claude Code, Codex, Copilot, OpenCode, OMP, Antigravity CLI and local subscription
 // readings on this machine, as one JSON document.
 //
 //   node collect.mjs [flags]
@@ -10,7 +10,7 @@
 //   --no-rg         don't use ripgrep even when it is on PATH
 //   --now <ms>      the time to count days from (tests)
 //   --no-devcontainers  skip Docker and show only host usage, without removing container history
-//   --no-claude, --no-codex, --no-copilot, --no-opencode, --no-agy  skip that agent and leave its history,
+//   --no-claude, --no-codex, --no-copilot, --no-opencode, --no-omp, --no-agy  skip that agent and leave its history,
 //                   limits and models out of the answer (kept on disk)
 //   --docker-timeout <ms>  how long docker may take to answer (default 3000; a copy gets 10 times that)
 //   --pretty        indent the JSON
@@ -188,7 +188,7 @@ const CLAUDE_NEEDLES = ['"usage":{', '"type":"cost-state"', '"type":"ai-title"']
 const CODEX_NEEDLES = ['"type":"session_meta"', '"type":"turn_context"', '"type":"token_count"'];
 const COPILOT_NEEDLES = ['"type":"assistant.message"', '"type":"session.model_change"', '"type":"session.shutdown"', '"type":"session.start"', '"type":"session.resume"', '"type":"session.usage_record"', '"premium_interactions":{'];
 const NEEDLES = { claude: CLAUDE_NEEDLES, codex: CODEX_NEEDLES, copilot: COPILOT_NEEDLES };
-const AGENTS = [...Object.keys(NEEDLES), 'opencode', 'agy'];
+const AGENTS = [...Object.keys(NEEDLES), 'opencode', 'omp', 'agy'];
 
 // ---------------------------------------------------------------- arguments
 
@@ -258,12 +258,12 @@ function readJson(p) {
 }
 
 // Every regular *.jsonl under root, symlinks not followed (as ripgrep does).
-function walk(root, out) {
+function walk(root, out, onError) {
   let ents;
-  try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch { return; }
+  try { ents = fs.readdirSync(root, { withFileTypes: true }); } catch (e) { onError?.(e); return; }
   for (const e of ents) {
     const p = path.join(root, e.name);
-    if (e.isDirectory()) walk(p, out);
+    if (e.isDirectory()) walk(p, out, onError);
     else if (e.isFile() && e.name.endsWith('.jsonl')) out.push(p);
   }
 }
@@ -293,9 +293,9 @@ function matchLines(data, needles, onLine) {
 }
 
 // The plain Node prefilter: reads a file in large pieces and decodes only the lines that match.
-function scanFile(file, needles, onLine) {
+function scanFile(file, needles, onLine, onError, acceptHead) {
   let fd;
-  try { fd = fs.openSync(file, 'r'); } catch { return; }
+  try { fd = fs.openSync(file, 'r'); } catch (e) { onError?.(e); return; }
   const CH = 1 << 20;
   const buf = Buffer.allocUnsafe(CH);
   let pending = [];
@@ -303,9 +303,13 @@ function scanFile(file, needles, onLine) {
   try {
     for (;;) {
       let n;
-      try { n = fs.readSync(fd, buf, 0, CH, null); } catch { break; }
+      try { n = fs.readSync(fd, buf, 0, CH, null); } catch (e) { onError?.(e); break; }
       if (n === 0) break;
       const chunk = buf.subarray(0, n);
+      if (acceptHead) {
+        if (!acceptHead(chunk)) return;
+        acceptHead = null;
+      }
       const last = chunk.lastIndexOf(10);
       if (last < 0) { pending.push(Buffer.from(chunk)); continue; }
       let data;
@@ -659,6 +663,114 @@ async function readOpenCode(file) {
   } catch (e) {
     return { source: { ...source, error: firstLine(e.message) } };
   }
+}
+
+// ---------------------------------------------------------------- OMP (oh-my-pi), on the host
+
+// A padded title often comes before the session header. Check the first few physical
+// lines before filtering so a session-shaped record deep in another log cannot opt it in.
+function ompHeader(chunk) {
+  let start = 0;
+  for (let i = 0; i < 5 && start < chunk.length; i++) {
+    const nl = chunk.indexOf(10, start);
+    const line = chunk.toString('utf8', start, nl < 0 ? chunk.length : nl);
+    start = nl < 0 ? chunk.length : nl + 1;
+    let h;
+    try { h = JSON.parse(line); } catch { continue; }
+    if (h?.type === 'session' && typeof h.id === 'string' && h.id && typeof h.cwd === 'string' && h.cwd) return h;
+  }
+}
+
+function readOmp(home) {
+  // Not PI_CODING_AGENT_DIR: Pi reads it too, and its sessions would count as OMP's.
+  const dir = path.join(home, '.omp', 'agent', 'sessions');
+  const source = { agent: 'omp', where: 'host', box: null, files: 0, bytes: 0 };
+  const error = e => { source.error ??= firstLine(e.message); };
+  const files = [], sessions = new Map();
+  try {
+    if (!fs.statSync(dir, { throwIfNoEntry: false })) return null;
+    walk(dir, files, error);
+  } catch (e) { error(e); }
+  // Keep the physical header check and the usage scan on the same open file.
+  const needles = [Buffer.from('"usage"'), Buffer.from('"title"')];
+  const num = n => Number.isFinite(n) && n > 0 ? n : 0;
+  for (const file of files.sort()) {
+    try { source.bytes += fs.statSync(file).size; } catch (e) { error(e); continue; }
+    source.files++;
+    let s;
+    scanFile(file, needles, line => {
+      let e;
+      try { e = JSON.parse(line); } catch { return; }
+      if (e?.type === 'title' || e?.type === 'title_change') {
+        if (typeof e.title === 'string' && e.title.trim()) s.title = e.title.trim();
+        return;
+      }
+      const helper = e?.type === 'model_usage';
+      const m = helper ? e : e?.type === 'message' && e.message?.role === 'assistant' ? e.message : null;
+      const u = m?.usage;
+      if (!u || typeof u !== 'object' || Array.isArray(u) || typeof e.id !== 'string' || !e.id) return;
+      const at = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
+      // A resumed or forked file starts with copies of the original's lines, all written
+      // before its own header. They belong to the original, even after it is deleted: a copy
+      // can sit in another folder or session, and settled history keeps what the original
+      // already counted. Deleting an original before its day settles loses its usage, as
+      // deleting any agent's transcript does.
+      if (!Number.isFinite(at) || at < s.start) return;
+      // A reply is dated when its request started, as `omp stats` does. The entry is written
+      // when the reply ends, which can fall on the next day.
+      const ts = !helper && Number.isSafeInteger(m.timestamp) && m.timestamp > 0 ? m.timestamp : at;
+      const model = typeof m.model === 'string' && m.model ? m.model : 'unknown';
+      // OMP already counts reasoning in output. Codex web-search helpers report a larger
+      // totalTokens without saying which counter holds the rest; `omp stats` keeps the four too.
+      const r = { ts, model, in: num(u.input), out: num(u.output), cr: num(u.cacheRead),
+        cw: num(u.cacheWrite), cost: num(u.cost?.total) || null, count: helper ? 0 : 1 };
+      // A failed or aborted call with no tokens and no charge is no activity, as for OpenCode.
+      if (r.in || r.out || r.cr || r.cw || r.cost !== null) s.messages.push(r);
+    }, error, chunk => {
+      const h = ompHeader(chunk);
+      if (!h) return false;
+      // Only a task's subagent belongs to its parent. A /fork or resumed copy also names
+      // parentSession but is a session of its own; the start time drops its copied usage.
+      // Older versions wrote no forkTrigger (the oldest not even a parent path), but kept a
+      // task's file in a folder named after its parent's file, below the project folder; a fork
+      // sits beside its parent. Decide by that place alone, so deleting the parent later cannot
+      // turn saved task rows into main rows.
+      const named = typeof h.parentSession === 'string' && h.parentSession ? path.resolve(path.dirname(file), h.parentSession) : null;
+      const older = h.forkTrigger === undefined && path.relative(dir, file).split(path.sep).length > 2;
+      const sub = h.forkTrigger === 'task' || older;
+      const parent = older ? path.dirname(file) + '.jsonl' : sub ? named : null;
+      // Newer versions also keep the title in the header. A later title record replaces it.
+      const title = typeof h.title === 'string' && h.title.trim() ? h.title.trim() : null;
+      const start = typeof h.timestamp === 'string' ? Date.parse(h.timestamp) : NaN;
+      s = { id: h.id, dir: h.cwd, parent, sub, title, messages: [], start: Number.isFinite(start) ? start : -Infinity };
+      sessions.set(file, s);
+      return true;
+    });
+  }
+  // Tasks whose parent file is gone share a stand-in for it, so siblings stay one session and
+  // the returning parent leaves the saved count as it was. A missing task's own parent follows
+  // the folder rule up to the surviving ancestor. OMP names each project folder after its cwd,
+  // so a stand-in takes the cwd of a top-level session there, else its child's.
+  const folderCwd = new Map();
+  for (const [file, s] of sessions) {
+    const rel = path.relative(dir, file).split(path.sep);
+    if (rel.length === 2 && !folderCwd.has(rel[0])) folderCwd.set(rel[0], s.dir);
+  }
+  for (const s of [...sessions.values()]) {
+    let child = s, p = s.sub ? s.parent : null;
+    while (p && !sessions.has(p)) {
+      // Across Windows drives or shares the relative path stays absolute.
+      const relPath = path.relative(dir, p);
+      const rel = relPath.split(path.sep);
+      const inside = rel[0] !== '..' && !path.isAbsolute(relPath);
+      const up = inside && rel.length > 2 ? path.dirname(p) + '.jsonl' : null;
+      child = { id: path.basename(p, '.jsonl'), dir: (inside && folderCwd.get(rel[0])) || child.dir, parent: up,
+        sub: up !== null, title: child.title, messages: [], start: child.start };
+      sessions.set(p, child);
+      p = up;
+    }
+  }
+  return { sessions, source };
 }
 
 // ---------------------------------------------------------------- Optional quota commands
@@ -2160,7 +2272,7 @@ function copilotReading(points, now, stateDir = null) {
   return { at: q.ts, cacheKey: q.cacheKey, unlimited: q.unlimited, resets: q.resets, start: q.resets === null ? null : monthBefore(q.resets), pct, entitlement: q.entitlement, ...(q.free && { free: q.free }) };
 }
 
-function finish(col, sources, home, now, evals = null, cpCache = [], openCode = new Map(), agy = []) {
+function finish(col, sources, home, now, evals = null, cpCache = [], openCode, agy = [], omp) {
   const today = localParts(now).d;
   const hourlyFrom = dayShift(today, -(HOURLY_DAYS - 1));
   const wt = herdrWorktrees(home);
@@ -2525,49 +2637,53 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
 
   // A reply counts in its own folder. Its daily session counts in the root's folder at that
   // time, even if only a child replied. Biggest sessions shows the root's current folder.
-  const openCodeDirs = new Set();
-  for (const s of openCode.values()) {
-    if (s.dir) openCodeDirs.add(s.dir);
-    for (const move of s.locations ?? []) {
-      openCodeDirs.add(move.dir);
-      if (move.previous) openCodeDirs.add(move.previous);
+  for (const [agent, records] of [['opencode', openCode], ['omp', omp]]) {
+    if (!records?.size) continue;
+    // Resolve each agent's worktrees without changing another agent's project split.
+    const dirs = new Set();
+    for (const s of records.values()) {
+      if (s.dir) dirs.add(s.dir);
+      if (agent !== 'opencode') continue;
+      for (const move of s.locations ?? []) {
+        dirs.add(move.dir);
+        if (move.previous) dirs.add(move.previous);
+      }
+      for (const m of s.messages) dirs.add(m.dir);
     }
-    for (const m of s.messages) openCodeDirs.add(m.dir);
-  }
-  // OpenCode folders can identify its own worktrees without changing any quota's project split.
-  const mapOpenCode = openCodeDirs.size ? projectMapper([...raws, ...Array.from(openCodeDirs, path => ({ path, where: 'host' }))], wt) : mapProject;
-  const ocBases = new Map(), ocTops = new Map();
-  const ocBase = dir => {
-    if (!ocBases.has(dir)) ocBases.set(dir, from({ agent: 'opencode', where: 'host', box: null, project: mapOpenCode(dir) }, dir));
-    return ocBases.get(dir);
-  };
-  for (const s of openCode.values()) {
-    if (!s.messages.length) continue;
-    const root = openCodeRoot(s, openCode);
-    let top = ocTops.get(root.id);
-    if (!top) {
-      top = { ...ocBase(root.dir || '/'), title: root.title, sessionId: root.id, n: 0, first: Infinity, last: -Infinity, tok: 0, subTok: 0, cost: null, use: new Map() };
-      ocTops.set(root.id, top);
+    const map = projectMapper([...raws, ...Array.from(dirs, path => ({ path, where: 'host' }))], wt);
+    const bases = new Map(), byRoot = new Map();
+    const base = dir => {
+      if (!bases.has(dir)) bases.set(dir, from({ agent, where: 'host', box: null, project: map(dir) }, dir));
+      return bases.get(dir);
+    };
+    for (const s of records.values()) {
+      if (!s.messages.length) continue;
+      const root = sessionRoot(s, records);
+      let top = byRoot.get(root.id);
+      if (!top) {
+        top = { ...base(root.dir || '/'), title: root.title, sessionId: root.id, n: 0, first: Infinity, last: -Infinity, tok: 0, subTok: 0, cost: null, use: new Map() };
+        byRoot.set(root.id, top);
+      }
+      const fallback = s.models && dominantModel(s.models);
+      for (const m of s.messages) {
+        m.model ??= fallback;
+        m.sub = s.sub ?? Boolean(s.parent);
+        const rootDir = root.locations ? openCodeDirAt(root, m.ts, s === root ? m.seq : null) : root.dir;
+        add(base(m.dir ?? s.dir), m, m.cost, m.count ? root.id : null, base(rootDir || '/'));
+        const tok = tokSum(m);
+        top.n += m.count;
+        top.tok += tok;
+        if (m.sub) top.subTok += tok;
+        if (m.cost !== null) top.cost = (top.cost ?? 0) + m.cost;
+        top.first = Math.min(top.first, m.ts);
+        top.last = Math.max(top.last, m.ts);
+        used(top.use, m, m.cost);
+      }
     }
-    const fallback = dominantModel(s.models);
-    for (const m of s.messages) {
-      m.model ??= fallback;
-      m.sub = Boolean(s.parent);
-      const rootDir = openCodeDirAt(root, m.ts, s === root ? m.seq : null);
-      add(ocBase(m.dir), m, m.cost, m.count ? root.id : null, ocBase(rootDir || '/'));
-      const tok = tokSum(m);
-      top.n += m.count;
-      top.tok += tok;
-      if (m.sub) top.subTok += tok;
-      if (m.cost !== null) top.cost = (top.cost ?? 0) + m.cost;
-      top.first = Math.min(top.first, m.ts);
-      top.last = Math.max(top.last, m.ts);
-      used(top.use, m, m.cost);
+    for (const { use, subTok, ...top } of byRoot.values()) {
+      tops.push({ ...top, cost: top.cost === null ? null : round6(top.cost), model: dominantModel(use),
+        sub: top.tok ? Math.round(subTok / top.tok * 1e4) / 1e4 : 0, models: useOut(use) });
     }
-  }
-  for (const { use, subTok, ...top } of ocTops.values()) {
-    tops.push({ ...top, cost: top.cost === null ? null : round6(top.cost), model: dominantModel(use),
-      sub: top.tok ? Math.round(subTok / top.tok * 1e4) / 1e4 : 0, models: useOut(use) });
   }
 
   // --- Plugin evals: a run is a session of its project, at its end, marked where 'eval'. With its
@@ -2686,12 +2802,12 @@ function finish(col, sources, home, now, evals = null, cpCache = [], openCode = 
   return { rows: outRows, sessions: outSess, codexLimits, codexWindows, copilotLimits, copilotWindows, noQuotaPoints, today, hourlyFrom, top, punch: punchOut, punchDays, recent: recentOut, mapProject, unmapped, evals: ev ? ev.took : null, seen };
 }
 
-function openCodeRoot(s, sessions) {
+function sessionRoot(s, sessions) {
   const visited = new Set();
   let root = s;
   while (!root.root && sessions.has(root.parent)) {
     if (visited.has(root)) {
-      // A broken cycle still names one root, independent of SQLite's row order.
+      // A broken cycle still names one root, independent of read order.
       let p = sessions.get(root.parent);
       const first = root;
       while (p !== first) {
@@ -3287,7 +3403,7 @@ function cmp(a, b) {
   return 0;
 }
 
-const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-opencode] [--no-agy] [--no-quotas] [--docker-timeout <ms>] [--pretty] [--limits | --agy-limits] [--agy-quota-network] [--copilot-quota-network] [--codex-quota-network]\n`;
+const HELP = `usage: node collect.mjs [--home <dir>] [--state <dir> | --no-state] [--no-rg] [--now <ms>] [--no-devcontainers] [--no-claude] [--no-codex] [--no-copilot] [--no-opencode] [--no-omp] [--no-agy] [--no-quotas] [--docker-timeout <ms>] [--pretty] [--limits | --agy-limits] [--agy-quota-network] [--copilot-quota-network] [--codex-quota-network]\n`;
 
 async function main(argv) {
   const t0 = Date.now();
@@ -3385,9 +3501,10 @@ async function main(argv) {
   }
 
   const openCode = on('opencode') ? await readOpenCode(openCodeFile(home, !opt.home)) : null;
+  const omp = on('omp') ? readOmp(home) : null;
   const agy = on('agy') ? await readAgy(home, stateDir, now) : null;
   const res = finish(col, sources, home, now, on('claude') ? (folders) => readEvals(folders, stateDir) : null,
-    cpCache, openCode?.sessions, agy?.transcripts);
+    cpCache, openCode?.sessions, agy?.transcripts, omp?.sessions);
   const limits = on('claude') ? claudeLimits(home) : null;
   const codex = res.codexLimits;
   if (codex) codex.weeks = earlierCodexWeeks(Object.fromEntries(res.codexWindows.slice(-TRAIL_WEEKS).map((w) => [String(w.resets), w.trail])), codex.week ? String(res.codexWindows.find((w) => w.current).resets) : null);
@@ -3445,13 +3562,14 @@ async function main(argv) {
     took: {
       ms: Date.now() - t0,
       via: useRg ? 'rg' : 'node',
-      files: sources.reduce((a, s) => a + s.files.length, openCode?.source.files ?? 0) + (agy?.source.files ?? 0),
-      bytes: sources.reduce((a, s) => a + s.bytes, openCode?.source.bytes ?? 0) + (agy?.source.bytes ?? 0),
+      files: sources.reduce((a, s) => a + s.files.length, openCode?.source.files ?? 0) + (agy?.source.files ?? 0) + (omp?.source.files ?? 0),
+      bytes: sources.reduce((a, s) => a + s.bytes, openCode?.source.bytes ?? 0) + (agy?.source.bytes ?? 0) + (omp?.source.bytes ?? 0),
       lines: col.lines,
       bad: col.bad,
       sources: [
         ...sources.filter((s) => s.files.length).map((s) => ({ agent: s.agent, where: s.where, box: s.box, files: s.files.length, bytes: s.bytes, ...(s.via ? { via: s.via } : {}) })),
         ...(openCode ? [openCode.source] : []),
+        ...(omp ? [omp.source] : []),
         ...(agy ? [agy.source] : []),
         ...(dk?.entries ?? []),
       ],
